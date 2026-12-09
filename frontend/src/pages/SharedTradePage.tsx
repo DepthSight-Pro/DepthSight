@@ -87,7 +87,11 @@ export const SharedTradePage: React.FC = () => {
 	}, [sharedData]);
 
 	if (isLoading) {
-		return <AppLoader text={t("common:loading", "Loading trade execution...")} />;
+		return (
+			<div className="min-h-screen bg-[#070a11] flex flex-col items-center justify-center p-4">
+				<AppLoader size="xl" fullLogo text={t("common:loading", "Loading trade execution...")} />
+			</div>
+		);
 	}
 
 	if (isError || !sharedData) {
