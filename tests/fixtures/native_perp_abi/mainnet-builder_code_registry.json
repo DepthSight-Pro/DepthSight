@@ -1,0 +1,50 @@
+{
+  "source": "https://fullnode.mainnet.aptoslabs.com/v1/accounts/0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06/module/builder_code_registry",
+  "network": "mainnet",
+  "chain_id": 1,
+  "ledger_version": "8550263621",
+  "bytecode_sha256": "c0408ef790489802bcdc8e2fbf423cb7300351354886017b9cd99974a8a6788a",
+  "module": "builder_code_registry",
+  "package": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06",
+  "structs": [
+    {
+      "name": "BuilderCode",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": false,
+      "abilities": [
+        "copy",
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [
+        {
+          "name": "builder",
+          "type": "address"
+        },
+        {
+          "name": "fees",
+          "type": "u64"
+        }
+      ],
+      "variants": []
+    }
+  ],
+  "functions": [
+    {
+      "name": "get_approved_max_fee",
+      "visibility": "friend",
+      "is_entry": false,
+      "is_view": true,
+      "generic_type_params": [],
+      "params": [
+        "address",
+        "address"
+      ],
+      "return": [
+        "0x1::option::Option<u64>"
+      ]
+    }
+  ]
+}

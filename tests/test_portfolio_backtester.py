@@ -149,6 +149,7 @@ async def test_portfolio_backtester_initialization(
         return mock_market_data.get((symbol, timeframe))
 
     mock_download.side_effect = mock_download_klines
+    sample_contracts_config[0]["exchange_rules"]["tick_size"] = "0.01"
 
     pb = PortfolioBacktester(
         initial_balance=10000.0,
@@ -167,12 +168,17 @@ async def test_portfolio_backtester_initialization(
     assert isinstance(pb.strategy_instances["BTC_VB_1h"], BaseStrategy)
     assert not pb.market_data[("BTCUSDT", "1h")].empty
     assert "atr" in pb.market_data[("BTCUSDT", "1h")].columns
+    assert pb.exchange_info_map["BTCUSDT"]["tick_size"] == 0.01
 
 
 @patch("bot_module.portfolio_backtester.download_klines")
 async def test_run_backtest_and_generate_trades(
     mock_download, sample_contracts_config, sample_risk_limits, mock_market_data
 ):
+    # Keep the first BTC position open when the second entry signal arrives.
+    btc_candles = mock_market_data[("BTCUSDT", "1h")]
+    btc_candles.loc[btc_candles.index[1], "low"] = 20020.0
+
     async def mock_download_klines(symbol, timeframe, **kwargs):
         return mock_market_data.get((symbol, timeframe))
 
@@ -213,17 +219,22 @@ async def test_run_backtest_and_generate_trades(
             pass
         return 0.0
 
-    def check_signal_sync_dispatcher(self, *args, **kwargs):
+    def check_signal_sync_dispatcher(self, pair_info, market_data, prev_pair_info):
         strat_name = getattr(self, "NAME", "") or getattr(self, "strategy_name", "")
-        close_price = extract_close_from_args(*args, **kwargs)
+        candles = market_data["kline_1h"]
+        assert candles.index[-1] == pair_info["timestamp_dt"]
+        assert candles.index.max() <= pair_info["timestamp_dt"]
+        if prev_pair_info:
+            assert prev_pair_info["timestamp_dt"] < pair_info["timestamp_dt"]
+        close_price = extract_close_from_args(pair_info)
 
         if strat_name == "VolumeBreakout" or "BTC" in getattr(self, "contract_id", ""):
-            if abs(close_price - 20100.0) < 1e-4:
-                return [copy.deepcopy(mock_btc_signal)]
+            if close_price in {20100.0, 20050.0}:
+                return copy.deepcopy(mock_btc_signal), 0.0, None
         elif strat_name == "FakeBreakout" or "ETH" in getattr(self, "contract_id", ""):
             if abs(close_price - 1510.0) < 1e-4:
-                return [copy.deepcopy(mock_eth_signal)]
-        return []
+                return copy.deepcopy(mock_eth_signal), 0.0, None
+        return None, 0.0, None
 
     with (
         patch.object(
@@ -264,6 +275,39 @@ async def test_run_backtest_and_generate_trades(
 
         assert pb.current_balance != pb.initial_balance
         assert len(pb.equity_curve) > 2
+
+        from bot_module.research_calculations import calculate_portfolio
+
+        result = await calculate_portfolio(
+            MagicMock(),
+            "portfolio",
+            {
+                "initial_balance": 10000.0,
+                "start_date": "2023-01-01T00:00:00Z",
+                "end_date": "2023-01-02T00:00:00Z",
+                "contracts": sample_contracts_config,
+                "global_risk_limits": sample_risk_limits,
+            },
+            cloud=False,
+        )
+        assert result["portfolio_kpis"]["total_trades"] == 1
+        assert len(result["trade_log"]) == 1
+        assert result["equity_curve"][0][0] == "2023-01-01T00:00:00+00:00"
+        assert result["sliced_analytics"]["by_symbol"]["BTCUSDT"][
+            "pnl"
+        ] == pytest.approx(trade["pnl_net_total_trade"])
+
+        from api.schemas import PortfolioBacktestResult
+
+        result["portfolio_kpis"]["profit_factor"] = float("inf")
+        accepted = PortfolioBacktestResult.model_validate(result)
+        assert accepted.portfolio_kpis.profit_factor is None
+        assert (
+            PortfolioBacktestResult.model_validate_json(
+                accepted.model_dump_json()
+            ).trade_log
+            == result["trade_log"]
+        )
 
 
 @patch("bot_module.portfolio_backtester.download_klines")
@@ -321,8 +365,8 @@ async def test_l2_impact_changes_fill_price(
                 and abs(kline_close - self.trigger_kline_close_price) < 1e-4
             ):
                 self.emitted_count += 1
-                return [copy.deepcopy(self.signal_to_emit)]
-            return []
+                return copy.deepcopy(self.signal_to_emit), 0.0, None
+            return None, 0.0, None
 
     def make_emitter_dispatcher(emitter):
         def _dispatcher(self, *args, **kwargs):

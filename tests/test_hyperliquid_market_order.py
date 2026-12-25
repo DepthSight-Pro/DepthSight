@@ -57,6 +57,15 @@ async def test_hyperliquid_market_order_resolves_price_from_signal_details():
         assert len(call_kwargs["params"]["clientOrderId"]) == 34  # 0x + 32 hex chars
         # Verify response preserved raw clientOrderId for controller
         assert res.get("clientOrderId") == "x-entry-cc5267e3e29e4c"
+        execution = executor._to_execution_report(
+            {
+                "symbol": "XRP/USDC:USDC",
+                "id": "12345678",
+                "status": "closed",
+                "clientOrderId": call_kwargs["params"]["clientOrderId"],
+            }
+        )
+        assert execution["o"]["c"] == res["clientOrderId"]
     finally:
         if old_pro:
             await old_pro.close()

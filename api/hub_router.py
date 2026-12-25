@@ -147,6 +147,7 @@ async def get_optional_current_user(
         return None
     try:
         from .auth import get_current_user_from_token
+
         return await get_current_user_from_token(token, db)
     except Exception:
         return None
@@ -490,7 +491,9 @@ async def post_hub_feedback(
 
         assoc_user = current_user
         if assoc_user is None:
-            stmt_admin = select(models.User).filter(models.User.role == "admin").limit(1)
+            stmt_admin = (
+                select(models.User).filter(models.User.role == "admin").limit(1)
+            )
             res_admin = await db.execute(stmt_admin)
             assoc_user = res_admin.scalars().first()
 
@@ -2267,6 +2270,7 @@ async def get_mining_status(
 
     # 7. Check Genesis NFT Pass status on Arbitrum One
     from api.nft_verifier import verify_wallet_nft
+
     nft_info = {}
     if getattr(node, "wallet_address", None):
         try:
@@ -3245,7 +3249,20 @@ def score_trade_with_reason(
         return 0.0, "trade is not LIVE"
 
     raw_exchange = getattr(report, "exchange_id", None)
-    if raw_exchange:
+    from bot_module.exchanges.native.mining_scope import (
+        is_native_mining_exchange,
+        native_mainnet_mining_venue,
+    )
+
+    native_report = is_native_mining_exchange(raw_exchange)
+    if native_report and not native_mainnet_mining_venue(
+        raw_exchange,
+        getattr(report, "market_type", None),
+        getattr(report, "trade_mode", None),
+        getattr(config, "eligible_exchanges", None),
+    ):
+        return 0.0, "Native mining requires an explicitly enabled, live Mainnet perp"
+    if raw_exchange and not native_report:
         exch_str = str(raw_exchange).lower().strip()
         if "testnet" in exch_str or "demo" in exch_str:
             return 0.0, "trade is on testnet / demo"
@@ -3260,7 +3277,10 @@ def score_trade_with_reason(
             mtype = str(getattr(report, "market_type", "") or "futures").lower()
             lookup = f"{clean_exch}_{mtype}"
             if clean_exch not in eligible and lookup not in eligible:
-                return 0.0, f"exchange '{raw_exchange}' is not eligible for trade mining"
+                return (
+                    0.0,
+                    f"exchange '{raw_exchange}' is not eligible for trade mining",
+                )
 
     # 3. Must have valid entry/exit prices
     if (
@@ -3353,6 +3373,10 @@ def _estimate_rebate(
     """
     Calculates estimated rebate in USDT based on volume and exchange rates.
     """
+    from bot_module.exchanges.native.mining_scope import is_native_mining_exchange
+
+    if is_native_mining_exchange(report.exchange_id):
+        return 0.0
     if not report.trade_volume_usdt or report.trade_volume_usdt <= 0:
         return 0.0
 
@@ -3540,8 +3564,14 @@ async def get_node_trades(
                 "score": r.score,
                 "rewardTokens": r.reward_tokens or 0.0,
                 "miningMultiplier": r.mining_multiplier,
-                "nftPassType": (r.market_context or {}).get("nft_pass_type") if isinstance(r.market_context, dict) else None,
-                "nftMultiplierBonus": float((r.market_context or {}).get("nft_multiplier_bonus", 0.0)) if isinstance(r.market_context, dict) else 0.0,
+                "nftPassType": (r.market_context or {}).get("nft_pass_type")
+                if isinstance(r.market_context, dict)
+                else None,
+                "nftMultiplierBonus": float(
+                    (r.market_context or {}).get("nft_multiplier_bonus", 0.0)
+                )
+                if isinstance(r.market_context, dict)
+                else 0.0,
                 "createdAt": r.created_at.isoformat() if r.created_at else "",
             }
         )
@@ -3658,7 +3688,26 @@ async def post_telemetry_report(
         logger.info(
             f"[hub] Ignoring non-live / testnet telemetry report: exchange={report.exchange_id}, mode={trade_mode_str}"
         )
-        return {"status": "skipped", "message": "Testnet / non-live trades are not accepted for trade mining telemetry."}
+        return {
+            "status": "skipped",
+            "message": "Testnet / non-live trades are not accepted for trade mining telemetry.",
+        }
+
+    from bot_module.exchanges.native.mining_scope import (
+        NATIVE_REPORT_PREFIX,
+        is_native_mining_exchange,
+    )
+
+    # Native Mainnet execution is currently managed on this Hub. External
+    # node credentials are not proof of control of a native trading account,
+    # and must never claim or overwrite an internal report's scoped ID.
+    if is_native_mining_exchange(exch_str) or str(
+        report.broker_trade_id or ""
+    ).startswith(NATIVE_REPORT_PREFIX):
+        return {
+            "status": "skipped",
+            "message": "Native mining reports require a wallet bound to the managed Hub worker.",
+        }
 
     mining_cfg = await _get_active_mining_config(db)
     is_mining_eligible = False
@@ -3678,7 +3727,10 @@ async def post_telemetry_report(
             logger.info(
                 f"[hub] Ignoring telemetry report from ineligible exchange: {report.exchange_id}"
             )
-            return {"status": "skipped", "message": f"Exchange '{report.exchange_id}' is not an active mining partner."}
+            return {
+                "status": "skipped",
+                "message": f"Exchange '{report.exchange_id}' is not an active mining partner.",
+            }
 
     if mining_cfg and mining_cfg.is_mining_enabled:
         score, gate_reason = score_trade_with_reason(report, mining_cfg)
@@ -3704,15 +3756,22 @@ async def post_telemetry_report(
         if auth_node and getattr(auth_node, "wallet_address", None):
             try:
                 from api.nft_verifier import verify_wallet_nft
+
                 nft_res = await verify_wallet_nft(auth_node.wallet_address)
                 if nft_res.get("has_nft"):
                     nft_bonus = float(nft_res.get("bonus_multiplier", 0.0))
                     nft_type = nft_res.get("tier")
             except Exception as e:
-                logger.debug(f"[hub] Could not resolve NFT pass for {auth_node.wallet_address}: {e}")
+                logger.debug(
+                    f"[hub] Could not resolve NFT pass for {auth_node.wallet_address}: {e}"
+                )
 
         effective_mult = round(float(mining_mult + nft_bonus), 2)
-        market_ctx_dict = report.market_context.model_dump() if hasattr(report.market_context, "model_dump") else (report.market_context or {})
+        market_ctx_dict = (
+            report.market_context.model_dump()
+            if hasattr(report.market_context, "model_dump")
+            else (report.market_context or {})
+        )
         if nft_type:
             market_ctx_dict["nft_pass_type"] = nft_type
             market_ctx_dict["nft_multiplier_bonus"] = nft_bonus
@@ -3962,14 +4021,19 @@ async def trigger_mining_epoch(
     try:
         from tasks import _async_process_mining_epoch
 
-        await _async_process_mining_epoch(force_yesterday_date=force_date)
-        return {"status": "success", "message": "Mining epoch processed successfully."}
+        result = await _async_process_mining_epoch(force_yesterday_date=force_date)
     except Exception as e:
         logger.error(f"Error processing mining epoch: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to process mining epoch: {e}",
+            detail="Failed to process mining epoch.",
         )
+    if result is False:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Mining settlement is unavailable or already running.",
+        )
+    return {"status": "success", "message": "Mining epoch processed successfully."}
 
 
 async def _verify_hub_admin_access(
@@ -5059,7 +5123,11 @@ async def _resolve_user_promo_identity(
                     w.lower() for w in settings_wallets
                 ]:
                     settings_wallets.append(str(w_addr).strip())
-                if is_universal or any(e in k.lower() or k.lower() in e for e in ex_list) or (ex in k.lower() or k.lower() in ex):
+                if (
+                    is_universal
+                    or any(e in k.lower() or k.lower() in e for e in ex_list)
+                    or (ex in k.lower() or k.lower() in ex)
+                ):
                     for uid_key in (f"{exchange_id}_uid", f"{k}_uid", "uid"):
                         uid_val = v.get(uid_key)
                         if uid_val and str(uid_val) not in settings_uids:
@@ -5079,7 +5147,9 @@ async def _resolve_user_promo_identity(
     if not is_universal and ex_list:
         for single_ex in ex_list:
             try:
-                auto_uid = await _lookup_user_exchange_uid(db, current_user_obj.id, single_ex)
+                auto_uid = await _lookup_user_exchange_uid(
+                    db, current_user_obj.id, single_ex
+                )
                 if auto_uid and str(auto_uid) not in settings_uids:
                     settings_uids.append(str(auto_uid))
             except Exception as e:
@@ -5095,7 +5165,11 @@ async def _resolve_user_promo_identity(
     # a node found by UID may carry another UID linking a further node.
     node_uuids: List[str] = []
     uid_cols = []
-    target_exchanges = ex_list if ex_list else (["bitget", "bybit", "okx", "weex"] if is_universal else [ex])
+    target_exchanges = (
+        ex_list
+        if ex_list
+        else (["bitget", "bybit", "okx", "weex"] if is_universal else [ex])
+    )
     for target_e in target_exchanges:
         if "bitget" in target_e and models.HubNode.bitget_uid not in uid_cols:
             uid_cols.append(models.HubNode.bitget_uid)
@@ -5347,21 +5421,39 @@ async def get_promo_public_stats(
             if slots_val is not None:
                 try:
                     slots_num = int(slots_val)
-                    if token_id == 0 or q_type in ["telemetry_pass", "genesis", "genesis_pass"]:
+                    if token_id == 0 or q_type in [
+                        "telemetry_pass",
+                        "genesis",
+                        "genesis_pass",
+                    ]:
                         slots_genesis_total = slots_num
-                    elif token_id == 1 or q_type in ["core", "core_pass", "core_syndicate"]:
+                    elif token_id == 1 or q_type in [
+                        "core",
+                        "core_pass",
+                        "core_syndicate",
+                    ]:
                         slots_core_total = slots_num
-                    elif token_id == 2 or q_type in ["apex", "apex_pass", "apex_syndicate"]:
+                    elif token_id == 2 or q_type in [
+                        "apex",
+                        "apex_pass",
+                        "apex_syndicate",
+                    ]:
                         slots_apex_total = slots_num
                     elif q_type == "api_volume":
                         slots_web_total = slots_num
-                        if not any(isinstance(x, dict) and x.get("nft_token_id") == 0 for x in quests_list):
+                        if not any(
+                            isinstance(x, dict) and x.get("nft_token_id") == 0
+                            for x in quests_list
+                        ):
                             slots_genesis_total = slots_num
                         else:
                             slots_core_total = slots_num
                     elif q_type == "node_runner":
                         slots_pro_total = slots_num
-                        if not any(isinstance(x, dict) and x.get("nft_token_id") == 2 for x in quests_list):
+                        if not any(
+                            isinstance(x, dict) and x.get("nft_token_id") == 2
+                            for x in quests_list
+                        ):
                             slots_apex_total = slots_num
                 except (ValueError, TypeError):
                     pass
@@ -5373,32 +5465,24 @@ async def get_promo_public_stats(
     slots_total_supply = slots_genesis_total + slots_core_total + slots_apex_total
 
     # 2. Claimed slots across promo campaigns
-    genesis_claims_stmt = (
-        select(func.count(models.PromoClaim.id))
-        .where(
-            models.PromoClaim.quest_type.in_(["api_volume", "genesis", "genesis_pass", "web_quest"]),
-            models.PromoClaim.status != "rejected",
-        )
+    genesis_claims_stmt = select(func.count(models.PromoClaim.id)).where(
+        models.PromoClaim.quest_type.in_(
+            ["api_volume", "genesis", "genesis_pass", "web_quest"]
+        ),
+        models.PromoClaim.status != "rejected",
     )
-    core_claims_stmt = (
-        select(func.count(models.PromoClaim.id))
-        .where(
-            models.PromoClaim.quest_type.in_(["core", "core_pass", "core_syndicate"]),
-            models.PromoClaim.status != "rejected",
-        )
+    core_claims_stmt = select(func.count(models.PromoClaim.id)).where(
+        models.PromoClaim.quest_type.in_(["core", "core_pass", "core_syndicate"]),
+        models.PromoClaim.status != "rejected",
     )
-    apex_claims_stmt = (
-        select(func.count(models.PromoClaim.id))
-        .where(
-            models.PromoClaim.quest_type.in_(["apex", "apex_pass", "node_runner", "apex_syndicate"]),
-            models.PromoClaim.status != "rejected",
-        )
+    apex_claims_stmt = select(func.count(models.PromoClaim.id)).where(
+        models.PromoClaim.quest_type.in_(
+            ["apex", "apex_pass", "node_runner", "apex_syndicate"]
+        ),
+        models.PromoClaim.status != "rejected",
     )
-    total_claims_stmt = (
-        select(func.count(models.PromoClaim.id))
-        .where(
-            models.PromoClaim.status != "rejected",
-        )
+    total_claims_stmt = select(func.count(models.PromoClaim.id)).where(
+        models.PromoClaim.status != "rejected",
     )
 
     slots_genesis_taken = int((await db.execute(genesis_claims_stmt)).scalar() or 0)
@@ -5430,9 +5514,7 @@ async def get_promo_public_stats(
 
     # B. From PromoClaim (verified_volume on Bitget ONLY)
     claims_vol_stmt = (
-        select(
-            func.coalesce(func.sum(models.PromoClaim.verified_volume), 0.0)
-        )
+        select(func.coalesce(func.sum(models.PromoClaim.verified_volume), 0.0))
         .join(
             models.PromoCampaign,
             models.PromoCampaign.id == models.PromoClaim.campaign_id,
@@ -5606,9 +5688,9 @@ async def get_promo_leaderboard(
         claims_stmt = (
             select(
                 models.PromoClaim.wallet_address,
-                func.coalesce(
-                    func.sum(models.PromoClaim.verified_volume), 0.0
-                ).label("vol"),
+                func.coalesce(func.sum(models.PromoClaim.verified_volume), 0.0).label(
+                    "vol"
+                ),
             )
             .join(
                 models.PromoCampaign,
@@ -5765,7 +5847,6 @@ async def get_promo_leaderboard(
     )
 
 
-
 @router.get("/promo/status", response_model=schemas.PromoStatusResponse)
 async def get_promo_status(
     authorization: Optional[str] = Header(None),
@@ -5901,9 +5982,7 @@ async def get_promo_status(
     )
     exchange_guard = []
     if not is_universal_exchange:
-        ex_items = [
-            e.strip().lower() for e in target_exchange.split(",") if e.strip()
-        ]
+        ex_items = [e.strip().lower() for e in target_exchange.split(",") if e.strip()]
         if len(ex_items) > 1:
             exchange_guard = [
                 or_(
@@ -6033,8 +6112,7 @@ async def get_promo_status(
             user_claim_filters.append(models.PromoClaim.exchange_uid == str(u))
     if claim_wallet:
         user_claim_filters.append(
-            func.lower(models.PromoClaim.wallet_address)
-            == func.lower(claim_wallet)
+            func.lower(models.PromoClaim.wallet_address) == func.lower(claim_wallet)
         )
 
     if user_claim_filters:
@@ -6334,11 +6412,16 @@ async def claim_promo_quest(
             "*",
             "any",
         )
-        is_multi = len([e.strip() for e in (target_exchange or "").split(",") if e.strip()]) > 1
+        is_multi = (
+            len([e.strip() for e in (target_exchange or "").split(",") if e.strip()])
+            > 1
+        )
         if (is_univ or is_multi or "hyperliquid" in target_exchange.lower()) and (
             identity["has_key"] or identity["has_wallet"] or current_user_obj
         ):
-            wallet_candidate = identity["wallet"] or (node.wallet_address if node else None)
+            wallet_candidate = identity["wallet"] or (
+                node.wallet_address if node else None
+            )
             exchange_uid = (
                 f"user_{current_user_obj.id}"
                 if current_user_obj
@@ -6366,9 +6449,7 @@ async def claim_promo_quest(
     )
     exchange_guard = []
     if not is_universal_exchange:
-        ex_items = [
-            e.strip().lower() for e in target_exchange.split(",") if e.strip()
-        ]
+        ex_items = [e.strip().lower() for e in target_exchange.split(",") if e.strip()]
         if len(ex_items) > 1:
             exchange_guard = [
                 or_(
@@ -6687,7 +6768,11 @@ async def claim_promo_quest(
         success_msg = f"NFT Pass #{nft_token_id or 1} ({nft_name}) successfully reserved! Your wallet {wallet_addr_to_check} has been registered for the Thirdweb Airdrop on Arbitrum One."
     else:
         # Credit HubNode total_mined & MiningLedger only for token rewards
-        target_node.total_mined = float(target_node.total_mined or 0.0) + reward
+        await db.execute(
+            update(models.HubNode)
+            .where(models.HubNode.node_uuid == target_node.node_uuid)
+            .values(total_mined=func.coalesce(models.HubNode.total_mined, 0.0) + reward)
+        )
         today = datetime.now(timezone.utc).date()
         ledger_stmt = select(models.MiningLedger).where(
             models.MiningLedger.node_uuid == target_node.node_uuid,
@@ -6696,7 +6781,9 @@ async def claim_promo_quest(
         ledger_entry = (await db.execute(ledger_stmt)).scalars().first()
         if ledger_entry:
             ledger_entry.total_reward = float(ledger_entry.total_reward or 0.0) + reward
-            ledger_entry.welcome_bonus = float(ledger_entry.welcome_bonus or 0.0) + reward
+            ledger_entry.welcome_bonus = (
+                float(ledger_entry.welcome_bonus or 0.0) + reward
+            )
         else:
             new_ledger = models.MiningLedger(
                 node_uuid=target_node.node_uuid,

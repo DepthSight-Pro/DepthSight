@@ -87,8 +87,9 @@ export const DownloadDataDialog: React.FC = () => {
 
 			toast({
 				title: t("success", "Success"),
-				description:
-					data.message || t("downloadComplete", "Download completed"),
+				description: data.status === "queued"
+					? t("downloadQueued", { taskId: data.task_id })
+					: data.message || t("downloadComplete", "Download completed"),
 			});
 			setOpen(false);
 		} catch (error) {

@@ -24,6 +24,7 @@
 	"running": "Running",
 	"filters": "Filters",
 	"taskSubmittedWithId": "Task {{taskId}} has been submitted.",
+	"cloudAiTaskUnavailable": "No result is available for AI task {{id}}. Check its status before submitting again.",
 	"loadedToEditor": "Configuration loaded into Strategy Editor.",
 	"plan": "Plan",
 	"logout": "Log out",

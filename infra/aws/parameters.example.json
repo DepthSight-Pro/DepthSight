@@ -1,0 +1,19 @@
+{
+  "HubBundle": "ACTIVE_4GB_X86_PUBLIC_IPV4_BUNDLE",
+  "HubBlueprint": "ubuntu_24_04",
+  "HubKeyPair": "existing-lightsail-key-name",
+  "AdminSshCidr": "192.0.2.42/32",
+  "VpcId": "vpc-0123456789abcdef0",
+  "WorkerSubnetCidr": "172.31.240.0/24",
+  "DatabaseName": "depthsight_db",
+  "HistoryVersion": "initial",
+  "ArtifactBrowserOrigin": "",
+  "EnterpriseArtifactOrigin": "",
+  "LargeResultOffloadMiB": "0",
+  "ComputeImageDigest": "",
+  "LegacyResearchDispatchEnabled": "false",
+  "ConfirmationModelFile": "",
+  "SimulationOracleFile": "",
+  "TradingAmi": "",
+  "TradingWorkerEnvironment": "testnet"
+}

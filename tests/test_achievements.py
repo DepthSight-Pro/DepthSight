@@ -355,7 +355,9 @@ async def test_first_backtest_and_performance_achievements(
             mock_session.execute.return_value = mock_result
 
             # Mock the backtester to return specific KPIs
-            with patch("tasks.DepthSightBacktester") as mock_backtester:
+            with patch(
+                "bot_module.depthsight_backtester.DepthSightBacktester"
+            ) as mock_backtester:
                 mock_instance = mock_backtester.return_value
                 mock_instance.run_async = AsyncMock(
                     return_value={

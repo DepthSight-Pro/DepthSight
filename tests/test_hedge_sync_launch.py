@@ -2,12 +2,36 @@
 """SYNC_STEP hedge launch: shared lot step, notional validation, fan-out."""
 
 import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api import crud, models, schemas
+from api.routes import strategies
+
+
+@pytest.mark.asyncio
+async def test_hyperliquid_demo_hedge_lots_use_testnet_usdc(monkeypatch):
+    import ccxt.async_support as ccxt
+
+    market = {"precision": {"amount": 0.00001}, "limits": {"amount": {"min": 0.00001}}}
+    client = Mock(
+        load_markets=AsyncMock(return_value={"BTC/USDC:USDC": market}),
+        fetch_ticker=AsyncMock(return_value={"last": 46000}),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(ccxt, "hyperliquid", Mock(return_value=client))
+    monkeypatch.setattr(
+        strategies, "_HEDGE_MARKETS_CACHE", {"hyperliquid": (float("inf"), {})}
+    )
+
+    result = await strategies._fetch_hedge_lot_specs("hyperliquid_testnet", ["BTCUSDT"])
+
+    client.set_sandbox_mode.assert_called_once_with(True)
+    client.fetch_ticker.assert_awaited_once_with("BTC/USDC:USDC")
+    assert result["BTCUSDT"] == {"step": 0.00001, "min_qty": 0.00001, "price": 46000}
 
 
 async def _second_key(db_session, user_id, exchange="bitget"):

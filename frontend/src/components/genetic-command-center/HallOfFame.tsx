@@ -14,7 +14,7 @@ import {
 import type React from "react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useSimulationStore } from "@/components/simulation/simulationStore";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -47,6 +47,8 @@ interface RealStrategy {
 		total_trades?: number;
 		win_rate?: number;
 		profit_factor?: number;
+		status?: string;
+		backtest_run_id?: string;
 	};
 }
 
@@ -236,6 +238,26 @@ const HallOfFame: React.FC<Props> = ({ evoState }) => {
 													<div className="text-[10px] text-muted-foreground truncate max-w-[150px] font-mono">
 														{strat.kpis?.total_trades || 0} trades
 													</div>
+											{strat.kpis.status === "EVALUATION_COMPLETED" &&
+												strat.kpis.backtest_run_id && (
+													<Link
+														className="text-xs text-primary hover:underline"
+														to={`/research/backtests/${strat.kpis.backtest_run_id}`}
+														onClick={(event) => event.stopPropagation()}
+													>
+														{t("discovery:evaluation.completed")}
+													</Link>
+												)}
+											{strat.kpis.status === "PENDING_EVALUATION" && (
+												<span className="text-xs text-muted-foreground">
+													{t("discovery:evaluation.pending")}
+												</span>
+											)}
+											{strat.kpis.status === "EVALUATION_UNAVAILABLE" && (
+												<span className="text-xs text-muted-foreground">
+													{t("discovery:evaluation.unavailable")}
+												</span>
+											)}
 												</div>
 											</div>
 										</TableCell>

@@ -1,4 +1,5 @@
 import logging
+import os
 
 import redis
 from celery import Celery
@@ -6,6 +7,51 @@ from celery import Celery
 from . import config
 
 logger = logging.getLogger(__name__)
+
+# Keep the original broker contract unless every producer/consumer shares the
+# compact profile. Unknown task names retain Celery's default queue.
+CORE_QUEUE = "hub-core"
+COMPUTE_QUEUE = "hub-compute"
+CORE_TASKS = (
+    "tasks.process_mining_epoch",
+    "tasks.verify_native_mining_pending",
+    "tasks.check_expired_subscriptions",
+    "tasks.update_affiliate_commissions_task",
+    "tasks.update_leaderboard_ranks",
+    "tasks.recalculate_gene_rarity",
+    "tasks.concurrent_task_watchdog",
+    "tasks.process_live_trade_analytics",
+    "tasks.run_paper_trading_session",
+    "sync_pending_telemetry_task",
+    "maybe_promote_to_community",
+    "cleanup_stale_community_memories",
+)
+COMPUTE_TASKS = (
+    "run_backtest_task",
+    "run_portfolio_backtest_task",
+    "run_optimization_task",
+    "run_genetic_search_task",
+    "evaluate_strategy_task",
+    "run_simulation_inspector_task",
+    "tasks.run_simulation",
+    "tasks.run_autopilot",
+    "tasks.run_ai_workflow",
+    "run_data_pipeline_task",
+    "tasks.stage_history",
+    "tasks.process_backtest_analytics",
+    "tasks.generate_dataset",
+    "tasks.train_model",
+)
+
+
+def compact_task_routes():
+    if os.getenv("CELERY_SPLIT_QUEUES", "false").lower() != "true":
+        return None
+    return {
+        **{name: {"queue": CORE_QUEUE} for name in CORE_TASKS},
+        **{name: {"queue": COMPUTE_QUEUE} for name in COMPUTE_TASKS},
+    }
+
 
 celery_app = Celery(
     "tasks",
@@ -23,6 +69,7 @@ celery_app.conf.update(
     worker_concurrency=config.CELERY_WORKER_CONCURRENCY,
     worker_prefetch_multiplier=config.CELERY_WORKER_PREFETCH_MULTIPLIER,
     task_acks_late=True,
+    task_routes=compact_task_routes(),
     worker_max_tasks_per_child=5,
 )
 
@@ -56,6 +103,15 @@ _orig_send_task = celery_app.send_task
 
 
 def eager_send_task(name, args=None, kwargs=None, **options):
+    if (
+        name in COMPUTE_TASKS
+        and os.getenv("HUB_COMPUTE_MODE", "local").strip().lower() == "fargate"
+    ):
+        from api.cloud_compute import ComputeUnavailable
+
+        raise ComputeUnavailable(
+            "This workload requires cloud admission. Local execution is disabled.", 503
+        )
     if celery_app.conf.task_always_eager:
         task = celery_app.tasks.get(name)
         if task:

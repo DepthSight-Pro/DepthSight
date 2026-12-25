@@ -30,6 +30,7 @@ import { useTranslation } from "react-i18next";
 import { ExchangeBadge } from "@/components/layout/AccountSelector";
 import { PageLayout } from "@/components/layout/PageLayout";
 import { AddApiKeyModal } from "@/components/settings/AddApiKeyModal";
+import NativeApiKeyInventory from "@/components/settings/NativeApiKeyInventory";
 import { BlacklistSection } from "@/components/settings/BlacklistSection";
 import { McpSection } from "@/components/settings/McpSection";
 import { ConfirmationModal } from "@/components/shared/ConfirmationModal";
@@ -848,6 +849,7 @@ export default function Settings() {
 								</TableBody>
 							</Table>
 						)}
+						<NativeApiKeyInventory keys={config.apiKeys || []} paused={isAddApiKeyModalOpen} />
 					</SettingsSection>
 				</TabsContent>
 

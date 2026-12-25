@@ -1,4 +1,10 @@
 {
+	"autopilot": {
+		"stop": "Stop",
+		"stopping": "Stopping…",
+		"stopped": "Autopilot stopped.",
+		"stopFailed": "Could not request cancellation. Try stopping again."
+	},
 	"pageTitle": "Research Center",
 	"taskHistory": {
 		"title": "Task History",

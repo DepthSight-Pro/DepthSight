@@ -6,6 +6,36 @@ import pytest
 from bot_module.dataset_generator import DatasetGenerator
 
 
+async def test_model_lab_training_loaders_accept_generated_parquet(tmp_path):
+    from bot_module import train_offline_model, train_sklearn_batch
+
+    path = tmp_path / "dataset.parquet"
+    pd.DataFrame(
+        {
+            "timestamp_signal": ["2026-04-25T00:00:00Z", "2026-04-25T00:01:00Z"],
+            "timestamp_close": ["2026-04-25T00:15:00Z", "2026-04-25T00:16:00Z"],
+            "strategy": ["OnlineAgentStrategy"] * 2,
+            "atr_14_rel": [0.01, 0.02],
+            "y_true": [0, 1],
+        }
+    ).to_parquet(path)
+
+    x, y, t0, t1, names = train_sklearn_batch.load_training_data(
+        path, "y_true", "raw_features_json", use_all_numeric_features=True
+    )
+    assert names == ["atr_14_rel"]
+    assert list(y) == [0, 1]
+    assert (pd.to_datetime(t0) < pd.to_datetime(t1)).all()
+    assert list(x["atr_14_rel"]) == [0.01, 0.02]
+
+    river_x, river_y, river_names = train_offline_model.load_training_data(
+        path, "y_true", "raw_features_json"
+    )
+    assert river_names == names
+    assert list(river_y) == list(y)
+    assert list(river_x["atr_14_rel"]) == [0.01, 0.02]
+
+
 pytestmark = pytest.mark.asyncio
 
 

@@ -42,6 +42,10 @@ while [ $# -gt 0 ]; do
             CLI_REFERRER_CODE="${1#*=}"
             shift
             ;;
+        --aws-cloud)
+            DEPTHSIGHT_DEPLOYMENT=aws-cloud
+            shift
+            ;;
         *)
             shift
             ;;
@@ -98,15 +102,18 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
-# 2. Self-healing (Fix CRLF issues if files were uploaded from Windows)
-echo -e "${BLUE}[*] Sanitizing file endings (CRLF -> LF)...${NC}"
-find . -type f -name "*.sh" -exec sed -i 's/\r$//' {} +
-find . -type f -name "Caddyfile" -exec sed -i 's/\r$//' {} +
-find . -type f -name ".env*" -exec sed -i 's/\r$//' {} +
-find . -type f -name "Dockerfile*" -exec sed -i 's/\r$//' {} +
-if [ ! -f "gcp_key.json" ]; then
-    [ -d "gcp_key.json" ] && rm -rf gcp_key.json
-    touch gcp_key.json
+# AWS Cloud uses a prepared checkout and its persisted .env. The public
+# installer retains its bootstrap and one-command behavior.
+if [ -f ./infra/compose_mode.sh ]; then
+    source ./infra/compose_mode.sh
+    case "$(deployment_mode)" in
+        aws-cloud) deploy_aws_hub; exit ;;
+        self-hosted) ;;
+        *) echo 'Invalid DEPTHSIGHT_DEPLOYMENT.' >&2; exit 1 ;;
+    esac
+elif [ -n "${DEPTHSIGHT_DEPLOYMENT:-}" ] && [ "$DEPTHSIGHT_DEPLOYMENT" != self-hosted ]; then
+    echo 'Run the AWS installer from the prepared Hub checkout.' >&2
+    exit 1
 fi
 
 # 3. Initial System Setup
@@ -147,6 +154,20 @@ else
     cd "$PROJECT_DIR"
 fi
 
+# Prepare files in the actual project directory, including after a fresh clone.
+echo -e "${BLUE}[*] Sanitizing file endings (CRLF -> LF)...${NC}"
+find . -type f \( -name '*.sh' -o -name Caddyfile -o -name '.env*' -o -name 'Dockerfile*' \) \
+    -exec sed -i 's/\r$//' {} +
+if [ -d gcp_key.json ]; then
+    if ! rmdir -- gcp_key.json; then
+        echo -e "${RED}[!] gcp_key.json must be a file. Move the existing directory first.${NC}"
+        exit 1
+    fi
+fi
+if [ ! -f gcp_key.json ]; then
+    touch gcp_key.json
+fi
+
 # 4. Environment Configuration
 if [ ! -f .env ]; then
     echo -e "${BLUE}[*] Generating secure .env configuration...${NC}"
@@ -183,8 +204,8 @@ EMAIL="admin@example.com"
 START_BITCART="n"
 PROTOCOL="http"
 
-# We check for /dev/tty to support interactivity even in pipes (curl | bash)
-if [ -c /dev/tty ]; then
+# Test for a controlling terminal, including when the script arrives on stdin.
+if ( : < /dev/tty ) 2>/dev/null; then
     echo -e "${BLUE}[?] Are you deploying to a Public Cloud Server (Vultr/Contabo)? (y/N):${NC}"
     read -r IS_PUBLIC < /dev/tty
     IS_PUBLIC=$(echo "$IS_PUBLIC" | tr -d '\r' | tr '[:upper:]' '[:lower:]')

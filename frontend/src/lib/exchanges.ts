@@ -34,6 +34,8 @@ export const exchangeMeta: Record<
 	gate: { label: "Gate.io", color: "#3B82F6", glyph: "⬢" },
 	bingx: { label: "BingX", color: "#06B6D4", glyph: "⬔" },
 	hyperliquid: { label: "Hyperliquid", color: "#00D28E", glyph: "≋" },
+	risex: { label: "RISEx", color: "#7DD3FC", glyph: "R" },
+	decibel: { label: "Decibel", color: "#F9A8D4", glyph: "D" },
 };
 
 /** Logo asset per exchange id (used by ExchangeBadge and account lists). */
@@ -46,6 +48,10 @@ export const exchangeLogos: Record<string, string> = {
 	bingx: bingxLogo,
 	weex: weexLogo,
 	hyperliquid: hyperliquidLogo,
+	risex: "/logos/risex.svg",
+	risex_testnet: "/logos/risex.svg",
+	decibel: "/logos/decibel.svg",
+	decibel_testnet: "/logos/decibel.svg",
 };
 
 /** Human-readable display name per exchange id. */
@@ -58,6 +64,8 @@ export const exchangeLabels: Record<string, string> = {
 	bingx: "BingX",
 	weex: "WEEX",
 	hyperliquid: "Hyperliquid",
+	risex: "RISEx",
+	decibel: "Decibel",
 };
 
 /**
@@ -96,11 +104,44 @@ export function normalizeExchangeKey(
 		raw === "weex" ||
 		raw === "gate" ||
 		raw === "bingx" ||
-		raw === "hyperliquid"
+		raw === "hyperliquid" ||
+		raw === "risex" ||
+		raw === "decibel"
 	) {
 		return raw;
 	}
 	return null;
+}
+
+/**
+ * Resolves the exchange identifier used for public market-data (kline)
+ * requests. Unlike normalizeExchangeKey (which strips `_testnet` for display),
+ * native testnet venues must keep their network suffix because mainnet and
+ * testnet expose different catalogs and credentials.
+ */
+export function resolveKlineExchange(
+	positionExchange?: string | null,
+	apiKeyExchange?: string | null,
+): string | null {
+	const positionRaw = positionExchange?.trim() || null;
+	const keyRaw = apiKeyExchange?.trim() || null;
+	const positionBase = normalizeExchangeKey(positionRaw);
+	const keyBase = normalizeExchangeKey(keyRaw);
+	const isNativeBase = (base: string | null) =>
+		base === "risex" || base === "decibel";
+
+	if (isNativeBase(positionBase)) {
+		if (positionRaw?.toLowerCase().endsWith("_testnet")) return positionRaw;
+		if (
+			keyBase === positionBase &&
+			keyRaw?.toLowerCase().endsWith("_testnet")
+		) {
+			return keyRaw;
+		}
+		return positionRaw;
+	}
+	if (!positionBase && isNativeBase(keyBase)) return keyRaw;
+	return positionRaw ?? keyRaw;
 }
 
 /**

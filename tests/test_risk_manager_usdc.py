@@ -34,7 +34,9 @@ async def test_risk_manager_update_balance_usdc(dummy_settings):
 
 
 @pytest.mark.asyncio
-async def test_risk_manager_update_balance_prefers_positive_usdc_when_usdt_empty(dummy_settings):
+async def test_risk_manager_update_balance_prefers_positive_usdc_when_usdt_empty(
+    dummy_settings,
+):
     mock_executor = MagicMock()
     mock_executor.get_account_balance = AsyncMock(
         return_value={

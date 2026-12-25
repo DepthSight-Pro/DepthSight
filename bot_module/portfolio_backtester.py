@@ -123,7 +123,7 @@ class PortfolioBacktester:
             if result:
                 symbol, timeframe, data_df, specific_rules = result
                 self.market_data[(symbol, timeframe)] = data_df
-                self.exchange_info_map[symbol] = specific_rules
+                self._get_exchange_info(symbol, specific_rules)
                 loaded_count += 1
 
         if loaded_count == 0 and self.contracts:
@@ -689,6 +689,7 @@ class PortfolioBacktester:
             return None
 
         self.unified_timeline = sorted(list(all_timestamps))
+        previous_pair_info = {}
         logger.info(
             f"Unified timeline created with {len(self.unified_timeline)} unique timestamps, from {self.unified_timeline[0]} to {self.unified_timeline[-1]}."
         )
@@ -812,32 +813,45 @@ class PortfolioBacktester:
                         ),
                         None,
                     )
-                    l2_for_strat_symbol = current_ts_l2_snapshots.get(symbol_loop)
+                    candle_frame = self.market_data[(symbol_loop, timeframe_loop)]
+                    candle_index = candle_frame.index.get_loc(current_ts)
+                    pair_info = {
+                        **current_kline_for_strat.to_dict(),
+                        "symbol": symbol_loop,
+                        "last_price": float(current_kline_for_strat["close"]),
+                        "current_candle_index": int(candle_index),
+                        "timestamp_dt": current_ts,
+                        "candle_timeframe": timeframe_loop,
+                        **self._get_exchange_info(
+                            symbol_loop,
+                            contract_config_loop_event.get("exchange_rules"),
+                        ),
+                    }
+                    visible_data = {
+                        f"kline_{timeframe_loop}": candle_frame.iloc[
+                            : candle_index + 1
+                        ],
+                    }
+                    snapshot = current_ts_l2_snapshots.get(symbol_loop)
+                    if snapshot is not None:
+                        visible_data["depth_trading"] = snapshot
 
                     try:
-                        signals_from_strat: List[StrategySignal] = (
-                            strategy_instance_loop.check_signal_sync(
-                                kline=current_kline_for_strat,
-                                current_balance=self.current_balance,
-                                active_position=active_position_for_contract,
-                                snapshots=self.snapshots_for_ts.get(current_ts),
-                            )
+                        signal, _, _ = strategy_instance_loop.check_signal_sync(
+                            pair_info,
+                            visible_data,
+                            previous_pair_info.get(contract_id_loop),
                         )
-                        for s_obj in signals_from_strat:
-                            s_obj.contract_id = contract_id_loop
-                            s_obj.timestamp = current_ts
-                            if (
-                                not hasattr(s_obj, "strategy_name")
-                                or not s_obj.strategy_name
-                            ):
-                                s_obj.strategy_name = (
-                                    strategy_instance_loop.strategy_name
-                                    if hasattr(strategy_instance_loop, "strategy_name")
-                                    else type(strategy_instance_loop).__name__
-                                )
-                            new_signals_this_ts.append(s_obj)
+                        if signal is not None:
+                            signal.contract_id = contract_id_loop
+                            signal.timestamp = current_ts
+                            if not signal.strategy_name:
+                                signal.strategy_name = contract_config_loop_event[
+                                    "strategy_name"
+                                ]
+                            new_signals_this_ts.append(signal)
                             logger.info(
-                                f"Signal from {contract_id_loop} at {current_ts}: {s_obj.direction.name} {s_obj.symbol}"
+                                f"Signal from {contract_id_loop} at {current_ts}: {signal.direction.name} {signal.symbol}"
                             )
                     except Exception as e_sig_gen:
                         logger.error(
@@ -845,7 +859,11 @@ class PortfolioBacktester:
                             exc_info=True,
                         )
 
-                    if active_position_for_contract:
+                    previous_pair_info[contract_id_loop] = pair_info
+
+                    if active_position_for_contract and hasattr(
+                        strategy_instance_loop, "update_trailing_stops_sync"
+                    ):
                         try:
                             trailing_signals = (
                                 strategy_instance_loop.update_trailing_stops_sync(
@@ -945,9 +963,8 @@ class PortfolioBacktester:
                         p.contract_id == signal_to_process.contract_id
                         for p in self.active_positions.values()
                     )
-                    if (
-                        is_pos_active_for_contract_entry
-                        and not signal_to_process.allow_entry_with_existing_pos
+                    if is_pos_active_for_contract_entry and not getattr(
+                        signal_to_process, "allow_entry_with_existing_pos", False
                     ):
                         logger.info(
                             f"Signal for {signal_to_process.contract_id} on {signal_to_process.symbol} ignored: position already active and signal does not allow re-entry."

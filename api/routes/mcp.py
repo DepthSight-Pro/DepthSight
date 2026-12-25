@@ -149,8 +149,12 @@ async def mcp_streamable_http(
 async def mcp_sse_connect(
     request: Request,
     user: models.User = Depends(get_mcp_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    session = await sse_session_manager.create_session(user_id=user.id)
+    user_id = user.id
+    # The authentication dependency shares this session. An SSE request may stay open for hours.
+    await db.close()
+    session = await sse_session_manager.create_session(user_id=user_id)
 
     # Determine message posting endpoint relative to host
     base_path = request.scope.get("root_path", "") + "/api/v1/mcp/messages"

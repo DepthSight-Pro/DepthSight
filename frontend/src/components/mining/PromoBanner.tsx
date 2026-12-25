@@ -145,7 +145,7 @@ export const PromoBanner: React.FC<PromoBannerProps> = ({ promoStatus, onOpenQue
 						) : targetExKey === "bitget" ? (
 							<BitgetLogoSvg className="h-full w-full drop-shadow-[0_2px_8px_rgba(0,240,255,0.4)]" />
 						) : targetExLogo ? (
-							<img src={targetExLogo} alt={targetExLabel} className="h-full w-full object-contain" />
+							<img src={targetExLogo} alt={targetExLabel} className={`h-full w-full object-contain ${targetExKey === "decibel" ? "bg-white rounded-md p-1" : ""}`} />
 						) : (
 							<Gift className="h-6 w-6 text-cyan-400" />
 						)}

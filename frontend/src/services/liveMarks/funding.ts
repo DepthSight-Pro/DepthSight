@@ -1,35 +1,31 @@
 // frontend/src/services/liveMarks/funding.ts
-// Client-side funding-rate feed over public exchange websockets
-// (no auth, no backend). Dedicated lightweight sockets, opened only while
-// a consumer (e.g. the hedge funding widget) is subscribed.
-// Existing mark-price adapters are intentionally left untouched.
+// Funding-rate feeds for the hedge preview. Prefer public client sockets;
+// use the existing cached API where a market catalog or server credential is required.
 
 import { cleanSymbol } from "./types";
+import { openFundingSocket as openSocket } from "./fundingSocket";
+import { fundingNumber as num, subscribeHyperliquidFunding, subscribeNativeFunding } from "./fundingNative";
 
 export interface FundingTick {
 	symbol: string; // unified, e.g. "BTCUSDT"
-	exchange: string; // normalized: binance|bybit|okx|bitget|weex
-	ts: number; // ms, local receipt time
+	exchange: string; // network-qualified where applicable
+	ts: number; // ms, venue timestamp where available
 	/** Funding rate as a decimal (0.0001 = +0.0100%). Null when unknown. */
 	rate: number | null;
 	/** Next settlement timestamp (ms). Null when the venue doesn't send it. */
 	nextFundingMs?: number | null;
-	/** Settlement interval in hours. Defaults per venue (usually 8). */
+	/** Settlement interval in hours. Null if not known. */
 	intervalHours?: number | null;
+	maxAgeMs?: number;
+	nextFundingEstimated?: boolean;
+	accrualOnly?: boolean;
+	intervalAssumed?: boolean;
 }
 
 export type FundingCallback = (tick: FundingTick) => void;
 
 export interface FundingHandle {
 	close: () => void;
-}
-
-const RETRY_MS = 3000;
-
-function num(value: unknown): number | null {
-	const n =
-		typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
-	return Number.isFinite(n) ? n : null;
 }
 
 /** First finite number found under any of the given keys (object or [obj]). */
@@ -48,73 +44,6 @@ function firstNumMs(data: unknown, keys: string[]): number | null {
 	if (v === null || v <= 0) return null;
 	// Exchanges send ms; tolerate seconds just in case.
 	return v < 1e12 ? v * 1000 : v;
-}
-
-interface SocketHooks {
-	onOpen: (ws: WebSocket) => void;
-	onMessage: (ws: WebSocket, msg: unknown) => void;
-}
-
-function openSocket(url: string, hooks: SocketHooks): FundingHandle {
-	let ws: WebSocket | null = null;
-	let closed = false;
-	let retry: ReturnType<typeof setTimeout> | null = null;
-
-	const schedule = () => {
-		if (closed || retry) return;
-		retry = setTimeout(() => {
-			retry = null;
-			connect();
-		}, RETRY_MS);
-	};
-
-	const connect = () => {
-		if (closed) return;
-		try {
-			ws = new WebSocket(url);
-		} catch {
-			schedule();
-			return;
-		}
-		ws.onopen = () => {
-			try {
-				hooks.onOpen(ws as WebSocket);
-			} catch {
-				/* ignore */
-			}
-		};
-		ws.onmessage = (ev) => {
-			try {
-				hooks.onMessage(ws as WebSocket, JSON.parse(ev.data as string));
-			} catch {
-				/* ignore malformed tick */
-			}
-		};
-		ws.onerror = () => {
-			try {
-				ws?.close();
-			} catch {
-				/* noop */
-			}
-		};
-		ws.onclose = () => {
-			if (!closed) schedule();
-		};
-	};
-
-	connect();
-
-	return {
-		close: () => {
-			closed = true;
-			if (retry) clearTimeout(retry);
-			try {
-				ws?.close();
-			} catch {
-				/* noop */
-			}
-		},
-	};
 }
 
 const emit =
@@ -141,11 +70,12 @@ function subscribeBinance(symbol: string, cb: FundingCallback): FundingHandle {
 			emit(
 				cb,
 				"binance",
-				cleanSymbol(symbol),
+				symbol,
 				{
 					rate: num((d as Record<string, unknown>).r),
 					nextFundingMs: firstNumMs(d, ["T"]),
 					intervalHours: 8,
+					intervalAssumed: true,
 				},
 			)();
 		},
@@ -154,30 +84,25 @@ function subscribeBinance(symbol: string, cb: FundingCallback): FundingHandle {
 
 function subscribeBybit(symbol: string, cb: FundingCallback): FundingHandle {
 	const sym = cleanSymbol(symbol);
+	let previous: Record<string, unknown> = {};
 	return openSocket("wss://stream.bybit.com/v5/public/linear", {
-		onOpen: (ws) =>
-			ws.send(JSON.stringify({ op: "subscribe", args: [`tickers.${sym}`] })),
+		ping: '{"op":"ping"}',
+		onOpen: (ws) => {
+			previous = {};
+			ws.send(JSON.stringify({ op: "subscribe", args: [`tickers.${sym}`] }));
+		},
 		onMessage: (_ws, msg) => {
-			// v5 tickers: { topic: "tickers.BTCUSDT", data: { symbol, fundingRate } }
 			const m = msg as Record<string, unknown>;
-			const topic = String(m?.topic ?? "");
-			if (topic && !topic.startsWith("tickers.")) return;
-			const d = m?.data;
-			if (!d || typeof d !== "object") return;
-			const streamSym = cleanSymbol(
-				String((d as Record<string, unknown>).symbol ?? ""),
-			);
-			if (streamSym && streamSym !== sym) return;
-			emit(
-				cb,
-				"bybit",
-				sym,
-				{
-					rate: num((d as Record<string, unknown>).fundingRate),
-					nextFundingMs: null,
-					intervalHours: 8,
-				},
-			)();
+			if (m?.topic !== `tickers.${sym}` || !m.data || typeof m.data !== "object") return;
+			previous = m.type === "snapshot" ? { ...m.data } : { ...previous, ...m.data };
+			const hours = num(previous.fundingIntervalHour);
+			const rate = num(previous.fundingRate);
+			if (rate === null) return;
+			emit(cb, "bybit", symbol, {
+				rate,
+				nextFundingMs: firstNumMs(previous, ["nextFundingTime"]),
+				intervalHours: hours !== null && hours > 0 ? hours : null,
+			})();
 		},
 	});
 }
@@ -185,6 +110,7 @@ function subscribeBybit(symbol: string, cb: FundingCallback): FundingHandle {
 function subscribeBitget(symbol: string, cb: FundingCallback): FundingHandle {
 	const sym = cleanSymbol(symbol);
 	return openSocket("wss://ws.bitget.com/v2/ws/public", {
+		ping: "ping",
 		onOpen: (ws) =>
 			ws.send(
 				JSON.stringify({
@@ -194,12 +120,14 @@ function subscribeBitget(symbol: string, cb: FundingCallback): FundingHandle {
 			),
 		onMessage: (_ws, msg) => {
 			// v2 ticker: { arg: { instId }, data: [{ fundingRate, ... }] }
-			const arr = (msg as Record<string, unknown>)?.data;
-			if (!Array.isArray(arr) || arr.length === 0) return;
+			const data = msg as { arg?: { instId?: string }; data?: unknown[] };
+			const arr = data?.data;
+			if (data?.arg?.instId !== sym || !Array.isArray(arr) || arr.length === 0) return;
+			const hours = firstNum(arr, ["fundingRateInterval"]);
 			emit(
 				cb,
 				"bitget",
-				sym,
+				symbol,
 				{
 					rate: firstNum(arr, ["fundingRate"]),
 					nextFundingMs: firstNumMs(arr, [
@@ -207,7 +135,8 @@ function subscribeBitget(symbol: string, cb: FundingCallback): FundingHandle {
 						"fundingTime",
 						"nextUpdate",
 					]),
-					intervalHours: 8,
+					intervalHours: hours !== null && hours > 0 ? hours : 8,
+					intervalAssumed: hours === null || hours <= 0,
 				},
 			)();
 		},
@@ -216,33 +145,29 @@ function subscribeBitget(symbol: string, cb: FundingCallback): FundingHandle {
 
 function subscribeOkx(symbol: string, cb: FundingCallback): FundingHandle {
 	const base = cleanSymbol(symbol);
-	const instId = base.includes("-")
-		? base
+	const instId = symbol.endsWith("-SWAP")
+		? symbol
 		: base.endsWith("USDT")
 			? `${base.slice(0, -4)}-USDT-SWAP`
 			: base;
 	return openSocket("wss://ws.okx.com:8443/ws/v5/public", {
+		ping: "ping",
 		onOpen: (ws) =>
-			ws.send(
-				JSON.stringify({
-					op: "subscribe",
-					args: [{ channel: "tickers", instId }],
-				}),
-			),
+			ws.send(JSON.stringify({ op: "subscribe", args: [{ channel: "funding-rate", instId }] })),
 		onMessage: (_ws, msg) => {
-			// v5 tickers: { arg: { instId }, data: [{ fundingRate, fundingTime, ... }] }
-			const arr = (msg as Record<string, unknown>)?.data;
-			if (!Array.isArray(arr) || arr.length === 0) return;
-			emit(
-				cb,
-				"okx",
-				base,
-				{
-					rate: firstNum(arr, ["fundingRate"]),
-					nextFundingMs: firstNumMs(arr, ["fundingTime", "nextFundingTime"]),
-					intervalHours: 8,
-				},
-			)();
+			const data = msg as { arg?: { channel?: string; instId?: string }; data?: unknown[] };
+			if (data?.arg?.channel !== "funding-rate" || data.arg.instId !== instId ||
+				!Array.isArray(data.data) || data.data.length !== 1) return;
+			const [row] = data.data;
+			const fundingTime = firstNumMs(row, ["fundingTime"]);
+			const followingTime = firstNumMs(row, ["nextFundingTime"]);
+			emit(cb, "okx", symbol, {
+				rate: firstNum(row, ["fundingRate"]),
+				nextFundingMs: fundingTime,
+				intervalHours: fundingTime !== null && followingTime !== null && followingTime > fundingTime
+					? (followingTime - fundingTime) / 3_600_000
+					: null,
+			})();
 		},
 	});
 }
@@ -252,11 +177,11 @@ function subscribeWeex(symbol: string, cb: FundingCallback): FundingHandle {
 	// proxy instead (same pattern as the WEEX price adapter). Funding moves
 	// rarely, 60s cadence is plenty.
 	const sym = cleanSymbol(symbol);
-	let timer: ReturnType<typeof setInterval> | null = null;
-	let closed = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const lifetime = new AbortController();
 
 	const pollOnce = async () => {
-		if (closed) return;
+		if (lifetime.signal.aborted) return;
 		try {
 			const { apiClient } = await import("@/lib/apiClient");
 			const data = await apiClient<{
@@ -268,14 +193,17 @@ function subscribeWeex(symbol: string, cb: FundingCallback): FundingHandle {
 					exchange: "weex",
 					symbol: sym,
 				}).toString()}`,
+				{ signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(28_000)]) },
 			);
+			if (lifetime.signal.aborted) return;
 			const rate =
 				typeof data?.funding_rate === "number" ? data.funding_rate : null;
 			emit(
 				cb,
 				"weex",
-				sym,
+				symbol,
 				{
+					maxAgeMs: 180_000,
 					rate,
 					nextFundingMs:
 						typeof data?.next_funding_time_ms === "number"
@@ -289,17 +217,18 @@ function subscribeWeex(symbol: string, cb: FundingCallback): FundingHandle {
 				},
 			)();
 		} catch {
-			/* backend unreachable — hook keeps showing "…" */
+			/* The most recent quote expires when the proxy is unavailable. */
+		} finally {
+			if (!lifetime.signal.aborted) timer = setTimeout(() => { void pollOnce(); }, 60_000);
 		}
 	};
 
 	void pollOnce();
-	timer = setInterval(pollOnce, 60_000);
 
 	return {
 		close: () => {
-			closed = true;
-			if (timer) clearInterval(timer);
+			lifetime.abort();
+			clearTimeout(timer);
 		},
 	};
 }
@@ -321,7 +250,14 @@ export function subscribeFunding(
 	symbol: string,
 	cb: FundingCallback,
 ): FundingHandle {
+	const selected = symbol.trim().toUpperCase();
+	if (!selected) return { close: () => {} };
+	if (/^(risex|decibel)(?:_testnet)?$/.test(exchange)) {
+		return subscribeNativeFunding(exchange, selected, cb);
+	}
+	if (/^hyperliquid(?:_testnet)?$/.test(exchange)) {
+		return subscribeHyperliquidFunding(exchange, selected, cb);
+	}
 	const factory = FACTORIES[exchange];
-	if (!factory || !symbol) return { close: () => {} };
-	return factory(symbol, cb);
+	return factory ? factory(selected, cb) : { close: () => {} };
 }

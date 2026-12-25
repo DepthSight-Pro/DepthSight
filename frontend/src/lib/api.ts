@@ -2,10 +2,13 @@
 
 import {
 	keepPreviousData,
+	skipToken,
 	useMutation,
 	useQuery,
 	useQueryClient,
 } from "@tanstack/react-query";
+import { portfolioBacktestStatus, toPortfolioBacktestRun } from "./portfolioBacktest";
+import type { PortfolioBacktestTask } from "./portfolioBacktest";
 import type {
 	AccountStatusData,
 	Achievement,
@@ -326,14 +329,48 @@ export const useShareAgentMemory = () => {
 };
 
 export const usePostChatMessage = () => {
+	const { t } = useTranslation("common");
 	return useMutation<AIChatResponse, Error, AIChatRequest>({
-		mutationFn: (payload: AIChatRequest) =>
-			apiClient<AIChatResponse>("/ai/chat", {
+		mutationFn: async (payload: AIChatRequest) =>
+			resolveAiResponse(await apiClient<AIChatResponse | AiTask>("/ai/chat", {
 				method: "POST",
 				body: JSON.stringify(payload),
-			}),
+			}), (id) => t("cloudAiTaskUnavailable", { id })),
 	});
 };
+
+type AiTask = { task_id: string };
+
+async function readTaskWithResult<T extends { results?: unknown } = TaskData>(taskId: string, signal?: AbortSignal): Promise<T> {
+	const path = `/tasks/${encodeURIComponent(taskId)}`;
+	const task = await apiClient<T & { result_url?: string }>(`${path}?signed_result=true`, { signal });
+	if (!task.result_url) return task;
+	const { result_url } = task;
+	delete task.result_url;
+	try {
+		const response = await fetch(result_url, { credentials: "omit", redirect: "error", signal });
+		if (response.ok) {
+			task.results = await response.json();
+			return task;
+		}
+	} catch {
+		signal?.throwIfAborted();
+	}
+	return apiClient<T>(path, { signal });
+}
+
+async function resolveAiResponse<T extends object>(response: T | AiTask, error: (id: string) => string): Promise<T> {
+	if (!("task_id" in response)) return response;
+	const taskId = String(response.task_id);
+	const deadline = Date.now() + 2 * 60 * 60 * 1000;
+	while (Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 4000));
+		const task = await apiClient<{ status: string; results?: T; error_message?: string }>(`/tasks/${encodeURIComponent(taskId)}`);
+		if (task.status === "SUCCESS" && task.results) return task.results;
+		if (["FAILURE", "REVOKED"].includes(task.status)) throw new Error(task.error_message || error(taskId));
+	}
+	throw new Error(error(taskId));
+}
 
 export const useDeleteChatSession = () => {
 	const queryClient = useQueryClient();
@@ -480,12 +517,13 @@ export const useStopGeneticRun = () => {
 
 // --- HOOK FOR GENERATING STRATEGY FROM TEXT ---
 export const useGenerateStrategyFromText = () => {
+	const { t } = useTranslation("common");
 	return useMutation<StrategyConfigData, Error, GenerateStrategyPayload>({
-		mutationFn: (payload: GenerateStrategyPayload) =>
-			apiClient<StrategyConfigData>("/strategies/generate-from-text", {
+		mutationFn: async (payload: GenerateStrategyPayload) =>
+			resolveAiResponse(await apiClient<StrategyConfigData | AiTask>("/strategies/generate-from-text", {
 				method: "POST",
 				body: JSON.stringify(payload),
-			}),
+			}), (id) => t("cloudAiTaskUnavailable", { id })),
 	});
 };
 
@@ -767,8 +805,21 @@ export const useRunPortfolioBacktest = () => {
 export const usePortfolioBacktestRuns = () =>
 	useQuery<PortfolioBacktestRunListItemData[], Error>({
 		queryKey: ["portfolioBacktestRuns"],
-		queryFn: () =>
-			apiClient<PortfolioBacktestRunListItemData[]>("/portfolio-backtests"),
+		queryFn: async ({ signal }) => {
+			const rows = await apiClient<Array<
+				Omit<PortfolioBacktestRunListItemData, "run_id" | "portfolio_pnl" | "status"> & {
+					id: string;
+					pnl?: number;
+					status: string;
+				}
+			>>("/portfolio-backtests", { signal });
+			return rows.map(({ id, pnl, status, ...run }) => ({
+				...run,
+				run_id: id,
+				portfolio_pnl: pnl,
+				status: portfolioBacktestStatus(status),
+			}));
+		},
 		refetchInterval: (query) =>
 			query.state.data?.some(
 				(task) => task.status === "RUNNING" || task.status === "PENDING",
@@ -779,11 +830,8 @@ export const usePortfolioBacktestRuns = () =>
 export const usePortfolioBacktestRun = (runId: string | null) =>
 	useQuery<PortfolioBacktestRunDetailsData, Error>({
 		queryKey: ["portfolioBacktestRun", runId],
-		queryFn: () =>
-			apiClient<PortfolioBacktestRunDetailsData>(
-				`/portfolio-backtests/${runId}`,
-			),
-		enabled: !!runId,
+		queryFn: runId ? async ({ signal }) =>
+			toPortfolioBacktestRun(await readTaskWithResult<PortfolioBacktestTask>(runId, signal)) : skipToken,
 		refetchInterval: (query) =>
 			query.state.data &&
 			(query.state.data.status === "RUNNING" ||
@@ -1666,7 +1714,7 @@ export const useDeleteBacktestRun = () => {
 export const useOptimizationRun = (taskId: string | null) => {
 	const queryResult = useQuery<TaskData, Error>({
 		queryKey: ["taskStatus", taskId, "optimization"], // More specific key
-		queryFn: () => apiClient<TaskData>(`/tasks/${taskId}`),
+		queryFn: taskId ? ({ signal }) => readTaskWithResult(taskId, signal) : skipToken,
 		enabled: !!taskId,
 		refetchInterval: (query) => {
 			const data = query.state.data;
@@ -1760,7 +1808,13 @@ export const useFoundStrategies = (
 		queryFn: () =>
 			apiClient<FoundStrategyData[]>(`/discovery/runs/${runId}/results`),
 		enabled: !!runId && options?.enabled !== false,
-		refetchInterval: options?.refetchInterval ?? false,
+		refetchInterval: (query) =>
+			options?.refetchInterval ||
+			(query.state.data?.some(
+				(result) => result.kpis_json.status === "PENDING_EVALUATION",
+			)
+				? 10000
+				: false),
 	});
 	useApiErrorHandler(queryResult.error, `Found Strategies for Run ${runId}`);
 	return queryResult;
@@ -1802,7 +1856,7 @@ export const useResearchTasks = (page: number, pageSize: number) => {
 export const useTaskStatus = (taskId: string) => {
 	const queryResult = useQuery<TaskData, Error>({
 		queryKey: ["taskStatus", taskId],
-		queryFn: () => apiClient<TaskData>(`/tasks/${taskId}`),
+		queryFn: ({ signal }) => readTaskWithResult(taskId, signal),
 		enabled: !!taskId,
 		refetchInterval: 2000,
 	});

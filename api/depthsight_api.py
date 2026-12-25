@@ -139,6 +139,7 @@ from .routes.api_keys import (  # noqa: F401
     update_api_key_status_active,
 )
 from .routes.auth import auth_router
+from .routes.native_wallets import native_wallet_router
 from .routes.backtests import (  # noqa: F401
     backtests_router,
     create_shareable_backtest_link,
@@ -318,33 +319,48 @@ async def fetch_api_key_market_balance(
     http_session: aiohttp.ClientSession,
     market_type: str,
 ) -> schemas.AccountBalance:
-    api_key = security.decrypt_data(key_obj.encrypted_api_key)
-    api_secret = security.decrypt_data(key_obj.encrypted_api_secret)
+    is_native = key_obj.exchange.removesuffix("_testnet") in {"risex", "decibel"}
+    if is_native:
+        balances = {}
+        if market_type == MARKET_TYPE_FUTURES:
+            from .routes.native_wallets import (
+                read_native_worker_balance,
+                read_testnet_worker_balance,
+            )
 
-    if not api_key or not api_secret:
-        raise ValueError("Failed to decrypt credentials")
-
-    executor = create_exchange_executor(
-        exchange=key_obj.exchange,
-        api_key=api_key,
-        api_secret=api_secret,
-        session=http_session,
-        market_type=market_type,
-    )
-    try:
-        balances = await executor.get_account_balance()
-    finally:
-        close_method = getattr(executor, "close", None)
-        if callable(close_method):
-            try:
-                await close_method()
-            except Exception as exc:
-                logger.debug(
-                    "Failed to close balance executor for key %s: %s",
-                    key_obj.id,
-                    exc,
-                    exc_info=True,
-                )
+            read_balance = (
+                read_testnet_worker_balance
+                if key_obj.exchange.endswith("_testnet")
+                else read_native_worker_balance
+            )
+            balances = await read_balance(http_session, key_obj)
+    else:
+        api_key = security.decrypt_data(key_obj.encrypted_api_key)
+        api_secret = security.decrypt_data(key_obj.encrypted_api_secret)
+        if not api_key or not api_secret:
+            raise ValueError("Failed to decrypt credentials")
+        executor = create_exchange_executor(
+            exchange=key_obj.exchange,
+            api_key=api_key,
+            api_secret=api_secret,
+            session=http_session,
+            market_type=market_type,
+            rest_only=True,
+        )
+        try:
+            balances = await executor.get_account_balance()
+        finally:
+            close_method = getattr(executor, "close", None)
+            if callable(close_method):
+                try:
+                    await close_method()
+                except Exception as exc:
+                    logger.debug(
+                        "Failed to close balance executor for key %s: %s",
+                        key_obj.id,
+                        exc,
+                        exc_info=True,
+                    )
 
     assets = _asset_balances_from_exchange_response(balances)
     quote_asset = (
@@ -356,7 +372,11 @@ async def fetch_api_key_market_balance(
     locked_quote = _balance_float(quote_asset, "locked")
     wallet_balance = free_quote + locked_quote
     unrealized_pnl = _balance_float(quote_asset, "unrealized_pnl")
-    total_equity = wallet_balance + unrealized_pnl
+    total_equity = (
+        _balance_float(quote_asset, "equityWithPnl")
+        if is_native and "equityWithPnl" in quote_asset
+        else wallet_balance + unrealized_pnl
+    )
 
     return schemas.AccountBalance(
         api_key_id=key_obj.id,
@@ -693,6 +713,7 @@ async def _enforce_live_strategy_limit(
     request: schemas.StrategyStartRequest,
     db: AsyncSession,
     redis_client: redis.Redis,
+    verified_native_testnet: bool = False,
 ) -> None:
     if request.mode != "live":
         return
@@ -716,6 +737,9 @@ async def _enforce_live_strategy_limit(
                 "Please try again in a few minutes."
             ),
         )
+
+    if verified_native_testnet:
+        return
 
     live_limit = get_max_live_strategies(user.plan)
     plan_config = plans_config.get_plan(user.plan)
@@ -1497,9 +1521,11 @@ async def lifespan(app: FastAPI):
     try:
         import api.models as _models_registry
 
-        from .database import engine
+        from .database import POSTGRES_SCHEMA_INIT_LOCK, engine
 
         async with engine.begin() as conn:
+            if conn.dialect.name == "postgresql":
+                await conn.execute(POSTGRES_SCHEMA_INIT_LOCK)
             await conn.run_sync(_models_registry.Base.metadata.create_all)
             # Migration: add close_broker_trade_ids and entry_broker_trade_ids columns if missing
             try:
@@ -1683,25 +1709,28 @@ async def lifespan(app: FastAPI):
 
         asyncio.create_task(run_sync_loop_wrapper())
 
-    # Pre-load Oracle model for this worker to ensure deterministic behavior
+    # The compact Hub can leave the model on disk until a simulation needs it.
+    if os.getenv("ORACLE_PRELOAD", "true").lower() == "true":
+        try:
+            from .simulation_router import get_oracle
+
+            if get_oracle() is None:
+                logger.warning("Oracle model not available during preload")
+        except Exception:
+            logger.exception("Failed to preload Oracle model")
+
+    history_scan = None
+    admin_id = os.getenv("HUB_HISTORY_DAILY_ADMIN_ID")
+    if os.getenv("HUB_HISTORY_AUTO_PUBLISH") == "true" and admin_id:
+        from api.history_schedule import run_daily_history_scan
+
+        history_scan = asyncio.create_task(run_daily_history_scan(int(admin_id)))
     try:
-        from .simulation_router import get_oracle
-
-        oracle = get_oracle()
-        if oracle:
-            logger.info(
-                f"Oracle model pre-loaded successfully in worker PID: {lifespan_os.getpid()}"
-            )
-        else:
-            logger.warning(
-                f"Oracle model not available in worker PID: {lifespan_os.getpid()}"
-            )
-    except Exception as e:
-        logger.error(
-            f"Failed to pre-load Oracle model in worker PID {lifespan_os.getpid()}: {e}"
-        )
-
-    yield
+        yield
+    finally:
+        if history_scan:
+            history_scan.cancel()
+            await asyncio.gather(history_scan, return_exceptions=True)
     print(
         f"INFO: Application lifespan shutdown in worker PID: {lifespan_os.getpid()}..."
     )
@@ -2469,6 +2498,7 @@ include_application_routers(
         ai_meta_router,
         ai_core_router,
         api_keys_router,
+        native_wallet_router,
         backtests_router,
         strategies_router,
         account_router,

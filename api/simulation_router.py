@@ -13,12 +13,17 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, AsyncGenerator
 
 from fastapi import APIRouter, HTTPException, UploadFile, File, Depends
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .auth import get_current_user
-from . import models
+from . import crud, models
+from .cloud_compute import ComputeUnavailable, uses_cloud_compute
+from .cloud_routes import queue_cloud_workload
+from .database import async_session_factory, get_db
 from .dependencies import require_permission
+from .redis_client import get_redis_client
+from infra.compute_context import cloud_task_id
 
 MAX_UPLOAD_STRATEGY_BYTES = 5 * 1024 * 1024  # 5 MB
 
@@ -72,15 +77,6 @@ except ImportError as e:
     logger.warning(f"download_pipeline not available: {e}")
     DOWNLOADER_AVAILABLE = False
 
-# Oracle model import
-try:
-    from bot_module.oracle import Oracle
-
-    ORACLE_AVAILABLE = True
-except ImportError as e:
-    logger.warning(f"Oracle not available: {e}")
-    ORACLE_AVAILABLE = False
-
 # Global Oracle instance (lazy loaded) with thread-safe access
 import threading
 import os
@@ -103,10 +99,21 @@ def get_oracle():
     # Thread-safe initialization
     with _oracle_lock:
         # Double-check pattern
-        if _oracle_instance is None and ORACLE_AVAILABLE:
-            if ORACLE_MODEL_PATH.exists():
+        if _oracle_instance is None:
+            model_path = ORACLE_MODEL_PATH
+            if (
+                cloud_task_id.get()
+                and os.getenv("CLOUD_SIMULATION_ORACLE_FILE")
+                and not model_path.exists()
+            ):
+                from bot_module.cloud_history import archived_confirmation_model
+
+                model_path = archived_confirmation_model("CLOUD_SIMULATION_ORACLE_FILE")
+            if model_path.exists():
                 try:
-                    _oracle_instance = Oracle(ORACLE_MODEL_PATH)
+                    from bot_module.oracle import Oracle
+
+                    _oracle_instance = Oracle(model_path)
                     logger.info(
                         f"Oracle model loaded from {ORACLE_MODEL_PATH} in worker PID: {os.getpid()}"
                     )
@@ -1073,8 +1080,47 @@ def run_custom_variant_backtest(
 @simulation_router.post(
     "/download_data", dependencies=[Depends(require_permission("run_simulation"))]
 )
-async def download_data(request: DownloadDataRequest):
+async def download_data(
+    request: DownloadDataRequest,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
     """Manual trigger for data download."""
+    if inspector_in_cloud():
+        from api.cloud_compute import utc_now
+        from api.cloud_history_pipeline import queue_history_candidate
+        from infra.history_pipeline import pipeline_request, staging_bucket
+
+        try:
+            staging_bucket()
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        try:
+            params = pipeline_request(
+                {
+                    "symbols": ",".join(
+                        sorted({s.strip().upper() for s in request.symbols})
+                    ),
+                    "data_types": "klines",
+                    "timeframes": "1m",
+                    "start_date": request.start_date,
+                    "end_date": request.end_date,
+                    "update_only": False,
+                    "enrich_only": False,
+                    "delete_aggtrades": False,
+                },
+                utc_now().date(),
+            )
+            task_id = await queue_history_candidate(db, user.id, params, operator=False)
+            await db.commit()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ComputeUnavailable as exc:
+            await db.rollback()
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        return JSONResponse(
+            status_code=202, content={"status": "queued", "task_id": task_id}
+        )
     if not DOWNLOADER_AVAILABLE:
         raise HTTPException(status_code=500, detail="Downloader module not available")
 
@@ -1109,7 +1155,16 @@ async def get_available_assets():
     """Get list of available assets from data_storage"""
     try:
         assets = []
-        if DATA_STORAGE_PATH.exists():
+        if inspector_in_cloud():
+            from api.mcp.tools import get_storage_symbols_info
+
+            client = await get_redis_client()
+            try:
+                catalog = await get_storage_symbols_info(client)
+            finally:
+                await client.aclose()
+            assets = [item["symbol"] for item in catalog if item.get("klines_1m")]
+        elif DATA_STORAGE_PATH.exists():
             logger.info(f"Scanning assets in: {DATA_STORAGE_PATH}")
             # DEBUG: List first 5 items to log
             try:
@@ -1196,8 +1251,22 @@ def _read_simulation_inspector_events(
 @simulation_router.post(
     "/inspector/start", dependencies=[Depends(require_permission("run_simulation"))]
 )
-async def start_inspector_task(request: InspectorRequest):
-    """Queue Inspector Matrix in Celery and return the task id."""
+async def start_inspector_task(
+    request: InspectorRequest,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
+    """Queue Inspector Matrix and return the task ID."""
+    task_id = await queue_cloud_workload(
+        db, user, redis_client, "run_simulation_inspector_task", request.model_dump()
+    )
+    if task_id:
+        return {
+            "task_id": task_id,
+            "status": "PENDING",
+            "total": len(request.assets) * len(request.variants),
+        }
     try:
         from api.celery_app import celery_app
 
@@ -1215,9 +1284,14 @@ async def start_inspector_task(request: InspectorRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@simulation_router.get("/inspector/status/{task_id}", dependencies=[Depends(get_current_user)])
-async def get_inspector_task_status(task_id: str):
+@simulation_router.get(
+    "/inspector/status/{task_id}", dependencies=[Depends(get_current_user)]
+)
+async def get_inspector_task_status(task_id: str, user=Depends(get_current_user)):
     """Return current Celery/Redis state for an Inspector Matrix task."""
+    cloud_task = (
+        await cloud_inspector_task(task_id, user.id) if inspector_in_cloud() else None
+    )
     try:
         from celery.result import AsyncResult
         from api.celery_app import celery_app
@@ -1226,7 +1300,9 @@ async def get_inspector_task_status(task_id: str):
         state = await asyncio.to_thread(_read_simulation_inspector_state, task_id)
         return {
             "task_id": task_id,
-            "celery_status": celery_result.state,
+            "celery_status": cloud_task.status
+            if cloud_task and cloud_task.status in {"REVOKED", "FAILED", "COMPLETED"}
+            else celery_result.state,
             "state": state,
         }
     except Exception as e:
@@ -1237,8 +1313,60 @@ async def get_inspector_task_status(task_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def inspector_in_cloud():
+    try:
+        return uses_cloud_compute()
+    except ComputeUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+async def offload_simulation(db, user, operation, request, **arguments):
+    if cloud_task_id.get() or not inspector_in_cloud():
+        return None
+    client = await get_redis_client()
+    try:
+        task_id = await queue_cloud_workload(
+            db,
+            user,
+            client,
+            "tasks.run_simulation",
+            {
+                "operation": operation,
+                "request": request.model_dump(mode="json"),
+                "arguments": arguments,
+            },
+        )
+    finally:
+        await client.aclose()
+    return JSONResponse(
+        status_code=202, content={"task_id": task_id, "status": "PENDING"}
+    )
+
+
+async def simulation_candles(asset, start=None, end=None):
+    if cloud_task_id.get():
+        from bot_module.cloud_history import read_inspector_history
+
+        return await asyncio.to_thread(read_inspector_history, asset, start, end)
+    path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
+    if path.exists():
+        return await asyncio.to_thread(load_asset_data, path, include_tape=False)
+    return None
+
+
+async def cloud_inspector_task(task_id, user_id):
+    async with async_session_factory() as db:
+        task = await crud.get_task(db, user_id, task_id)
+    if not task or task.task_type != "simulation_inspector":
+        raise HTTPException(status_code=404, detail="Inspector task not found")
+    return task
+
+
 def _simulation_inspector_stream_response(
-    task_id: str, total_hint: Optional[int] = None
+    task_id: str,
+    total_hint: Optional[int] = None,
+    *,
+    cloud_owner: int | None = None,
 ) -> StreamingResponse:
     async def generate_task_events() -> AsyncGenerator[str, None]:
         try:
@@ -1268,6 +1396,23 @@ def _simulation_inspector_stream_response(
             for event in new_events:
                 yield f"data: {_json_dumps(event)}\n\n"
             last_event_count += len(new_events)
+
+            if cloud_owner is not None:
+                task = await cloud_inspector_task(task_id, cloud_owner)
+                if (
+                    task.status == "COMPLETED"
+                    and (task.results or {}).get("status") == "SUCCESS"
+                ):
+                    completed = {
+                        "type": "complete",
+                        "task_id": task_id,
+                        "total": task.results["total"],
+                    }
+                    yield f"data: {_json_dumps(completed)}\n\n"
+                    break
+                if task.status in {"FAILED", "REVOKED"}:
+                    yield f"data: {_json_dumps({'type': 'error', 'task_id': task_id, 'message': task.error_message or 'Inspector task stopped'})}\n\n"
+                    break
 
             if state:
                 status_value = str(state.get("status") or celery_result.state).upper()
@@ -1303,9 +1448,18 @@ def _simulation_inspector_stream_response(
     )
 
 
-@simulation_router.get("/inspector/celery/stream/{task_id}", dependencies=[Depends(get_current_user)])
-async def stream_existing_inspector_task(task_id: str):
+@simulation_router.get(
+    "/inspector/celery/stream/{task_id}", dependencies=[Depends(get_current_user)]
+)
+async def stream_existing_inspector_task(
+    task_id: str, user=Depends(get_current_user), db=Depends(get_db)
+):
     """Stream Redis-backed progress for an already queued Inspector Matrix task."""
+    owner_id = user.id
+    await db.close()
+    if inspector_in_cloud():
+        await cloud_inspector_task(task_id, owner_id)
+        return _simulation_inspector_stream_response(task_id, cloud_owner=owner_id)
     return _simulation_inspector_stream_response(task_id)
 
 
@@ -1313,11 +1467,25 @@ async def stream_existing_inspector_task(task_id: str):
     "/inspector/celery/stream",
     dependencies=[Depends(require_permission("run_simulation"))],
 )
-async def run_inspector_celery_stream(request: InspectorRequest):
+async def run_inspector_celery_stream(
+    request: InspectorRequest,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
     """
     Queue Inspector Matrix in Celery and stream Redis-backed progress.
     Keeps the frontend SSE contract compatible with /inspector/stream.
     """
+    if task_id := await queue_cloud_workload(
+        db, user, redis_client, "run_simulation_inspector_task", request.model_dump()
+    ):
+        owner_id = user.id
+        await db.close()
+        return _simulation_inspector_stream_response(
+            task_id, len(request.assets) * len(request.variants), cloud_owner=owner_id
+        )
+    await db.close()
     try:
         from api.celery_app import celery_app
     except Exception as e:
@@ -1337,11 +1505,19 @@ async def run_inspector_celery_stream(request: InspectorRequest):
 @simulation_router.post(
     "/inspector/stream", dependencies=[Depends(require_permission("run_simulation"))]
 )
-async def run_inspector_stream(request: InspectorRequest):
+async def run_inspector_stream(
+    request: InspectorRequest,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+    redis_client=Depends(get_redis_client),
+):
     """
     SSE Streaming Inspector - returns results as backtests complete.
     Format: Server-Sent Events (SSE)
     """
+    if inspector_in_cloud():
+        return await run_inspector_celery_stream(request, user, db, redis_client)
+    await db.close()
     logger.info(f"[SSE] Inspector stream started in worker PID: {os.getpid()}.")
     logger.info(f"Dates received: start={request.start_date}, end={request.end_date}")
     logger.info(f"Downloader available: {DOWNLOADER_AVAILABLE}")
@@ -1641,21 +1817,18 @@ async def run_inspector_stream(request: InspectorRequest):
     response_model=List[BacktestResult],
     dependencies=[Depends(require_permission("run_simulation"))],
 )
-async def run_backtest(request: BacktestRequest):
+async def run_backtest(
+    request: BacktestRequest, user=Depends(get_current_user), db=Depends(get_db)
+):
     """Run vector backtest for a list of assets"""
+    if queued := await offload_simulation(db, user, "backtest", request):
+        return queued
     results = []
 
     for asset in request.assets:
         try:
             # Load asset data
-            parquet_path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
-            if not parquet_path.exists():
-                logger.warning(f"Asset data not found: {parquet_path}")
-                continue
-
-            klines = await asyncio.to_thread(
-                load_asset_data, parquet_path, include_tape=False
-            )
+            klines = await simulation_candles(asset)
 
             if klines is None or klines.empty:
                 logger.warning(f"No klines data for {asset}")
@@ -1712,8 +1885,12 @@ async def run_backtest(request: BacktestRequest):
     response_model=InspectorMatrixResult,
     dependencies=[Depends(require_permission("run_simulation"))],
 )
-async def run_inspector(request: InspectorRequest):
+async def run_inspector(
+    request: InspectorRequest, user=Depends(get_current_user), db=Depends(get_db)
+):
     """Run Inspector Matrix for multiple assets and variants (synchronous, without streaming)"""
+    if queued := await offload_simulation(db, user, "inspector", request):
+        return queued
     if not BACKTESTER_AVAILABLE or not LOADER_AVAILABLE:
         raise HTTPException(
             status_code=503, detail="Backtester or loader not available"
@@ -1726,17 +1903,8 @@ async def run_inspector(request: InspectorRequest):
 
         try:
             # Load data
-            parquet_path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
-            if not parquet_path.exists():
-                logger.warning(f"No parquet file for {asset}")
-                for variant in request.variants:
-                    matrix[asset][variant] = InspectorCell(
-                        pnl_pct=0, win_rate=0, trades_count=0, sharpe=0
-                    )
-                continue
-
-            klines = await asyncio.to_thread(
-                load_asset_data, parquet_path, include_tape=False
+            klines = await simulation_candles(
+                asset, request.start_date, request.end_date
             )
 
             if klines is None or klines.empty:
@@ -1829,8 +1997,14 @@ async def run_inspector(request: InspectorRequest):
     response_model=PortfolioSimulationResult,
     dependencies=[Depends(require_permission("run_simulation"))],
 )
-async def run_portfolio_simulation(request: PortfolioSimulationRequest):
+async def run_portfolio_simulation(
+    request: PortfolioSimulationRequest,
+    user=Depends(get_current_user),
+    db=Depends(get_db),
+):
     """Run sequential portfolio simulation (with ready trades)"""
+    if queued := await offload_simulation(db, user, "portfolio", request):
+        return queued
     if not SIMULATOR_AVAILABLE:
         raise HTTPException(
             status_code=503, detail="SequentialPortfolioSimulator not available"
@@ -1927,7 +2101,9 @@ async def run_portfolio_simulation(request: PortfolioSimulationRequest):
     response_model=PortfolioSimulationResult,
     dependencies=[Depends(require_permission("run_simulation"))],
 )
-async def run_portfolio_full(request: PortfolioFullRequest):
+async def run_portfolio_full(
+    request: PortfolioFullRequest, user=Depends(get_current_user), db=Depends(get_db)
+):
     """
     Full portfolio simulation:
     1. Runs backtest for all assets with chosen variant
@@ -1935,6 +2111,8 @@ async def run_portfolio_full(request: PortfolioFullRequest):
     3. Passes them to SequentialPortfolioSimulator
     4. Returns results
     """
+    if queued := await offload_simulation(db, user, "portfolio-full", request):
+        return queued
     import pandas as pd
 
     # Detailed diagnostic of module availability
@@ -1962,14 +2140,7 @@ async def run_portfolio_full(request: PortfolioFullRequest):
         # 1. Collect trades from all assets and ALL variants
         for asset in request.assets:
             try:
-                parquet_path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
-                if not parquet_path.exists():
-                    logger.warning(f"No parquet file for {asset}")
-                    continue
-
-                klines = await asyncio.to_thread(
-                    load_asset_data, parquet_path, include_tape=False
-                )
+                klines = await simulation_candles(asset)
 
                 if klines is None or klines.empty:
                     logger.warning(f"No data for {asset}")
@@ -2271,8 +2442,13 @@ async def get_asset_detail(
     asset: str,
     request: AssetDetailRequest,
     current_user: models.User = Depends(get_current_user),
+    db=Depends(get_db),
 ):
     """Get detailed asset data for Deep Dive view"""
+    if queued := await offload_simulation(
+        db, current_user, "asset-detail", request, asset=asset
+    ):
+        return queued
     if not BACKTESTER_AVAILABLE or not LOADER_AVAILABLE:
         raise HTTPException(
             status_code=503, detail="Backtester or data loader not available"
@@ -2282,18 +2458,21 @@ async def get_asset_detail(
         import pandas as pd
 
         # 1. Load data WITH ORACLE - use the same method as inspector
-        parquet_path = _resolve_asset_parquet_path(asset)
-        if not parquet_path.exists():
-            raise HTTPException(
-                status_code=404, detail=f"Asset data not found: {asset}"
-            )
-
-        # Use load_asset_data to get merged data with Oracle
-        try:
-            df = load_asset_data(parquet_path, include_tape=False)
-        except Exception as e:
-            logger.warning(f"load_asset_data failed, falling back to read_parquet: {e}")
-            df = pd.read_parquet(parquet_path)
+        if cloud_task_id.get():
+            df = await simulation_candles(asset)
+        else:
+            parquet_path = _resolve_asset_parquet_path(asset)
+            if not parquet_path.exists():
+                raise HTTPException(
+                    status_code=404, detail=f"Asset data not found: {asset}"
+                )
+            try:
+                df = load_asset_data(parquet_path, include_tape=False)
+            except Exception as e:
+                logger.warning(
+                    f"load_asset_data failed, falling back to read_parquet: {e}"
+                )
+                df = pd.read_parquet(parquet_path)
 
         backtest_data = build_simulation_mtf_data(df)
 

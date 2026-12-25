@@ -6,6 +6,7 @@ import msgpack
 import zstandard
 from typing import Dict, Any, Optional, List, Set, Tuple
 from unittest.mock import MagicMock, AsyncMock
+from types import SimpleNamespace
 import shutil
 
 # Imports
@@ -48,6 +49,43 @@ def test_visual_config_indicators_do_not_depend_on_strategy_name():
 
     assert "RSI_21" in indicators
     assert "ADX_18" in indicators
+
+
+async def test_model_lab_collects_only_features_with_complete_future_labels():
+    candles = create_base_kline_data(num_rows=200, start_price=100.0)
+    candles[["open", "close", "low"]] = 100.0
+    candles["high"] = 101.0
+
+    def extract(market_data, pair_info):
+        visible = market_data["kline_1m"]
+        assert visible.index[-1] == pair_info["timestamp_dt"]
+        return {}, {"close": float(visible.iloc[-1]["close"])}
+
+    agent = SimpleNamespace(candle_timeframe="1m", _extract_and_normalize=extract)
+    engine = DepthSightBacktester(
+        strategy_name="OnlineAgentStrategy",
+        symbol="TESTUSDT",
+        params={},
+        historical_data={"kline_1m": candles},
+        initial_balance=10000,
+        min_trades_required=0,
+        risk_params={},
+        backtest_risk_params={},
+        execution_config={"commission_pct": 0, "slippage_pct": 0},
+        strategy_defaults={},
+        ml_sim_log_path=None,
+        ml_training_mode=True,
+        collect_data_mode=True,
+        ml_agent_instance=agent,
+        ml_training_config={"ML_TRAINING_LABEL_LOOKAHEAD_BARS": 5},
+    )
+
+    samples = (await engine.run_async())["training_data"]
+
+    assert samples
+    assert {row["y_true"] for row in samples} == {1}
+    assert samples[0]["raw_features_json"] == {"close": 100.0}
+    assert pd.Timestamp(samples[-1]["timestamp_signal"]) == candles.index[-6]
 
 
 # --- Fixture for V2 Backtester (VisualBuilderStrategy) ---

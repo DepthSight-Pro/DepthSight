@@ -98,7 +98,10 @@ def test_hyperliquid_packed_secret_tier():
     assert opts.get("feeInt") == 100
     assert opts.get("builderFee") is True
     # Verify secret was properly unpacked
-    assert executor._exchange.privateKey == "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    assert (
+        executor._exchange.privateKey
+        == "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    )
 
 
 def test_hyperliquid_disabled_builder_fee(monkeypatch):
@@ -116,5 +119,3 @@ def test_hyperliquid_disabled_builder_fee(monkeypatch):
     opts = executor._exchange.options
     assert opts.get("builderFee") is False
     assert opts.get("approvedBuilderFee") is False
-
-

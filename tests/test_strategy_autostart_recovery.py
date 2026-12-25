@@ -69,7 +69,8 @@ def mock_controller():
 
 
 @pytest.mark.asyncio
-async def test_save_and_load_running_strategies_redis(mock_controller):
+@pytest.mark.parametrize("managed", [False, True])
+async def test_save_and_load_running_strategies_redis(mock_controller, managed):
     """
     Verifies that running strategy instances are serialized into Redis on start
     and automatically restored upon _load_runtime_state.
@@ -107,6 +108,13 @@ async def test_save_and_load_running_strategies_redis(mock_controller):
     await controller._handle_start_strategy_command(payload)
     assert len(controller.running_strategy_instances) == 1
     assert f"{strat_id}:inst1" in controller.running_strategy_instances
+    active_instance = controller.running_strategy_instances[payload["id"]][0]
+    active_instance.register_tv_signal("recent", 60)
+    saved_signals = dict(active_instance.active_tv_signals)
+    if managed:
+        owner = AsyncMock()
+        controller.trading_checkpoint = (owner, None)
+    await controller._save_runtime_state()
 
     # 2. Check that Redis got the snapshot
     raw_saved = await controller.redis_client.get(controller.redis_key_runtime_state)
@@ -115,13 +123,19 @@ async def test_save_and_load_running_strategies_redis(mock_controller):
     assert "running_strategies" in saved_snapshot
     assert len(saved_snapshot["running_strategies"]) == 1
     assert saved_snapshot["running_strategies"][0]["config_id"] == strat_id
+    assert ("strategy_runtime" in saved_snapshot) is managed
 
     # 3. Simulate controller reboot: clear running instances
     controller.running_strategy_instances.clear()
     assert len(controller.running_strategy_instances) == 0
 
     # 4. Load runtime state from Redis
-    await controller._load_runtime_state()
+    if managed:
+        await controller._load_runtime_state(
+            owner.save_checkpoint.await_args.args[0], verified=True
+        )
+    else:
+        await controller._load_runtime_state()
 
     # 5. Verify strategy was restored
     assert len(controller.running_strategy_instances) == 1
@@ -131,6 +145,7 @@ async def test_save_and_load_running_strategies_redis(mock_controller):
     ]
     assert restored_payload["config_id"] == strat_id
     assert "BTCUSDT" in restored_payload["symbols"]
+    assert restored_instance.active_tv_signals == (saved_signals if managed else {})
 
 
 @pytest.mark.asyncio

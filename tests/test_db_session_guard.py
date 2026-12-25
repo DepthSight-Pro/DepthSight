@@ -44,7 +44,9 @@ os.environ.setdefault("POSTGRES_PORT", "5432")
 
 import pytest
 
-pytest.importorskip("tools.db_session_guard", reason="tools/db_session_guard is not present")
+pytest.importorskip(
+    "tools.db_session_guard", reason="tools/db_session_guard is not present"
+)
 
 from tools.db_session_guard import (  # noqa: E402
     ALLOWED,
@@ -277,15 +279,22 @@ async def handler(self):
 """
 
 
-def test_the_guard_finds_no_unowned_db_sessions():
+def test_the_guard_finds_no_unowned_db_sessions(tmp_path):
     """The whole repo: no acquisition outside the documented leftovers.
 
     The assertion is `== ALLOWED`, not `not in ALLOWED`: a new offender must
     fail the test, and an allowlist entry that stops matching (because it
     was fixed) must fail it too, so the entry cannot go stale.
     """
+    # A clean repository needs no real violation as proof that scanning runs.
+    # Independently prove the same whole-tree scanner finds a seeded leak.
+    sample = tmp_path / "tools" / "session_probe.py"
+    sample.parent.mkdir()
+    sample.write_text(LEAK_ASYNC_FOR, encoding="utf-8")
+    assert find_offenders(tmp_path) == ["tools/session_probe.py:3"]
+    assert find_parse_failures() == []
+
     offenders = find_offenders()
-    assert offenders, "the guard found nothing at all - it is not running"
     allowed_hits = {_key(o) for o in offenders if _key(o) in ALLOWED}
     unexpected = [o for o in offenders if _key(o) not in ALLOWED]
     assert unexpected == [], f"unowned DB sessions: {unexpected}"
@@ -320,6 +329,24 @@ def test_the_guard_scans_every_python_file_in_the_repo():
         f"missing {sorted(str(p) for p in expected - scanned)[:10]}, "
         f"extra {sorted(str(p) for p in scanned - expected)[:10]}"
     )
+
+
+def test_the_guard_ignores_generated_aws_emulator_snapshots_only(tmp_path):
+    """Archived source copies are not the working source under test."""
+    old_snapshot = tmp_path / ".aws-emulator" / "acceptance-source-0ac38bb" / "api"
+    hidden_source = tmp_path / ".custom-source"
+    owned_source = tmp_path / "api"
+    for directory in (old_snapshot, hidden_source, owned_source):
+        directory.mkdir(parents=True)
+        (directory / "probe.py").write_text(LEAK_ASYNC_FOR, encoding="utf-8")
+    assert find_offenders(tmp_path) == [
+        ".custom-source/probe.py:3",
+        "api/probe.py:3",
+    ]
+    assert set(scanned_files(tmp_path)) == {
+        hidden_source / "probe.py",
+        owned_source / "probe.py",
+    }
 
 
 def test_the_guard_scans_the_repo_root_the_api_package_and_the_tools():
@@ -564,9 +591,9 @@ def test_the_session_release_never_swallows_a_failure():
     assert handlers, "db_session.py has no exception handler at all"
 
     for handler in handlers:
-        assert not (
-            len(handler.body) == 1 and isinstance(handler.body[0], ast.Pass)
-        ), "a rollback/close failure is swallowed with `except ...: pass`"
+        assert not (len(handler.body) == 1 and isinstance(handler.body[0], ast.Pass)), (
+            "a rollback/close failure is swallowed with `except ...: pass`"
+        )
 
     assert "except Exception: pass" not in source
     assert "logger.exception" in source, (

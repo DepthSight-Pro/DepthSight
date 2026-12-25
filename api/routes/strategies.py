@@ -5,13 +5,14 @@ import json
 import math
 import time
 import uuid
-from typing import Dict, List, Optional, Tuple, Literal
+from typing import Annotated, Dict, List, Optional, Tuple, Literal
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, status, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import crud, models, schemas, ai_assistant
+from ..ai_workflows import schedule_ai_workflow
 from ..auth import get_current_user
 from ..database import get_db
 from ..redis_client import get_redis_client
@@ -175,11 +176,18 @@ async def list_saved_strategy_configurations(
 async def generate_strategy_from_text_endpoint(
     request: schemas.GenerateStrategyRequest,
     current_user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header()] = None,
 ):
     """
     Accepts text strategy description, processes it using Gemini
     and returns complete strategy JSON structure.
     """
+    queued = await schedule_ai_workflow(
+        db, current_user, None, "generate", request, idempotency_key=idempotency_key
+    )
+    if queued:
+        return queued
     from ..depthsight_api import (
         _enforce_strategy_plan_restrictions,
         _user_has_pro_tier_access,
@@ -506,6 +514,20 @@ async def _fetch_hedge_lot_specs(exchange: str, symbols: List[str]) -> Dict[str,
     Raises HTTPException(502/400) when specs cannot be resolved — a SYNC
     launch must fail loudly rather than silently desync volumes.
     """
+    venue = (exchange or "").strip().lower()
+    if venue.removesuffix("_testnet") in {"risex", "decibel"}:
+        from bot_module.exchanges.native.catalog import NativeVenueError
+        from bot_module.exchanges.native.hedge_contract import native_hedge_lot_specs
+        from bot_module.exchanges.native.public import NativePublicMarket
+
+        native = NativePublicMarket(venue)
+        try:
+            return await native_hedge_lot_specs(native, symbols)
+        except NativeVenueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        finally:
+            await native.close()
+
     try:
         import ccxt.async_support as ccxt
     except ImportError as exc:
@@ -514,9 +536,9 @@ async def _fetch_hedge_lot_specs(exchange: str, symbols: List[str]) -> Dict[str,
             detail=f"ccxt is not installed: {exc}",
         )
 
-    exchange_id = (exchange or "").strip().lower().replace("_testnet", "")
+    exchange_id = venue.removesuffix("_testnet")
     now_epoch = time.time()
-    cached = _HEDGE_MARKETS_CACHE.get(exchange_id)
+    cached = _HEDGE_MARKETS_CACHE.get(venue)
     markets = None
     if cached and (now_epoch - cached[0]) < _HEDGE_MARKETS_TTL_SECONDS:
         markets = cached[1]
@@ -538,17 +560,28 @@ async def _fetch_hedge_lot_specs(exchange: str, symbols: List[str]) -> Dict[str,
                 },
             }
         )
+        if venue in {"hyperliquid_testnet", "bitget_testnet", "okx_testnet"}:
+            exchange_instance.set_sandbox_mode(True)
+        elif venue == "bybit_testnet":
+            exchange_instance.enable_demo_trading(True)
         if markets is None:
             markets = await asyncio.wait_for(
                 exchange_instance.load_markets(), timeout=30
             )
-            _HEDGE_MARKETS_CACHE[exchange_id] = (now_epoch, markets)
+            _HEDGE_MARKETS_CACHE[venue] = (now_epoch, markets)
 
         specs: Dict[str, dict] = {}
         for raw_symbol in symbols:
             symbol_upper = (raw_symbol or "").strip().upper()
             ccxt_symbol = symbol_upper
-            if "/" not in ccxt_symbol:
+            if exchange_id == "hyperliquid":
+                base = ccxt_symbol.split("/", 1)[0]
+                if "/" not in ccxt_symbol and base.endswith(("USDT", "USDC")):
+                    base = base[:-4]
+                if base.startswith("1000"):
+                    base = "K" + base[4:]
+                ccxt_symbol = f"{base}/USDC:USDC"
+            elif "/" not in ccxt_symbol:
                 for quote in ("USDT", "USDC", "USD"):
                     if ccxt_symbol.endswith(quote) and len(ccxt_symbol) > len(quote):
                         base = ccxt_symbol[: -len(quote)]
@@ -701,6 +734,17 @@ async def start_strategy_instance(
         request.hedge if (request.hedge is not None and request.hedge.enabled) else None
     )
     leg_b_key = None
+    native_pair = False
+    from bot_module.exchanges.native.runtime import (
+        native_mainnet_hub_enabled,
+        native_mainnet_hub_key_allowed,
+        native_testnet_hub_admin,
+        native_testnet_hub_key_allowed,
+    )
+
+    allow_native_live = native_testnet_hub_admin(current_user)
+    native_testnet_keys = []
+    native_worker_keys = []
     if hedge_request is not None:
         if hedge_request.leg_b_api_key_id is None:
             raise HTTPException(
@@ -734,6 +778,57 @@ async def start_strategy_instance(
                 f"(got '{api_key.exchange}' and '{leg_b_key.exchange}').",
             )
 
+        from bot_module.exchanges.native.catalog import NativeVenueError
+        from bot_module.exchanges.native.hedge_contract import native_hedge_pair
+
+        try:
+            native_pair = native_hedge_pair(
+                api_key.exchange,
+                leg_b_key.exchange,
+                size_mode=hedge_request.size_mode,
+                live=mode == "live",
+                allow_live_testnet=allow_native_live,
+                allow_live_mainnet=native_mainnet_hub_enabled(),
+            )
+        except NativeVenueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    if mode == "live":
+        from api.native_wallet_store import WalletStore
+        from bot_module.exchanges.native.catalog import network_for
+
+        for key in (api_key, leg_b_key):
+            if key is None or (key.exchange or "").removesuffix("_testnet") not in {
+                "risex",
+                "decibel",
+            }:
+                continue
+            is_testnet = key.exchange.endswith("_testnet")
+            allowed = (
+                native_testnet_hub_key_allowed(current_user, key)
+                if is_testnet
+                else native_mainnet_hub_key_allowed(key)
+            )
+            if (
+                not allowed
+                or not key.is_active
+                or (key.status == "invalid" if is_testnet else key.status != "valid")
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Select an active, verified DEX key for the enabled network",
+                )
+            if not await WalletStore(db).linked_worker(
+                current_user.id, key.id, network_for(key.exchange), int(time.time())
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="The selected DEX wallet is expired or unavailable",
+                )
+            native_worker_keys.append(key.id)
+            if is_testnet:
+                native_testnet_keys.append(key.id)
+
     # Ensure plans config is synchronized from database
     await plans_config.load_from_db(db)
 
@@ -741,7 +836,10 @@ async def start_strategy_instance(
     user_plan = plans_config.get_plan(current_user.plan)
     limits = user_plan.get("limits", {})
     keys_for_permission_check = [api_key] if leg_b_key is None else [api_key, leg_b_key]
-    if "allow_real_trading" not in user_plan.get("permissions", []):
+    verified_native_testnet = len(native_testnet_keys) == len(keys_for_permission_check)
+    if not verified_native_testnet and "allow_real_trading" not in user_plan.get(
+        "permissions", []
+    ):
         allow_free_bybit = limits.get("allow_free_bybit_trading", False)
         allow_free_weex = limits.get("allow_free_weex_trading", False)
         allow_free_okx = limits.get("allow_free_okx_trading", False)
@@ -814,6 +912,7 @@ async def start_strategy_instance(
         request=request,
         db=db,
         redis_client=redis_client,
+        verified_native_testnet=verified_native_testnet,
     )
 
     # Hedge leg B counts as its own live instance against the plan limit.
@@ -831,6 +930,7 @@ async def start_strategy_instance(
             request=request.model_copy(update={"api_key_id": int(leg_b_key.id)}),
             db=db,
             redis_client=redis_client,
+            verified_native_testnet=verified_native_testnet,
         )
 
     # 3. Perform permission checks (symbol list restrictions only apply to backtests)
@@ -924,6 +1024,28 @@ async def start_strategy_instance(
                         status_code=status.HTTP_502_BAD_GATEWAY,
                         detail=f"Unusable lot specs for {sym}.",
                     )
+                if native_pair:
+                    from bot_module.exchanges.native.catalog import decimal, positive
+                    from bot_module.exchanges.native.hedge_contract import shared_lot
+
+                    lot = shared_lot(spec_a["step"], spec_b["step"])
+                    notional_dec = positive(hedge_request.notional_usd)
+                    # Higher mark yields the smaller common size; both
+                    # minimums must be met at that exact shared quantity.
+                    size = (
+                        notional_dec
+                        / max(positive(spec_a["price"]), positive(spec_b["price"]))
+                        // lot
+                    ) * lot
+                    if size < max(
+                        decimal(spec_a["min_qty"]), decimal(spec_b["min_qty"])
+                    ):
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Native hedge notional misses the exact common lot/minimum for {sym}.",
+                        )
+                    qty_steps[sym] = float(lot)
+                    continue
                 shared_step = max(step_a, step_b)
                 qty_steps[sym] = shared_step
                 # Pre-validate: the synced qty must clear both min lots.
@@ -1034,7 +1156,53 @@ async def start_strategy_instance(
             logger.warning(f"Could not subscribe to command ack channel: {e_sub}")
             ack_pubsub = None
 
-        if target_api_key_id:
+        for key_id in native_worker_keys:
+            if ack_pubsub is None:
+                raise HTTPException(
+                    status_code=503, detail="DEX worker status is unavailable"
+                )
+
+            async def activate_wallet():
+                activation = uuid.uuid4().hex
+                await redis_client.publish(
+                    bot_config.REDIS_COMMAND_CHANNEL,
+                    json.dumps(
+                        {
+                            "command": "ACTIVATE_API_KEY",
+                            "command_id": activation,
+                            "payload": {
+                                "user_id": current_user.id,
+                                "api_key_id": key_id,
+                                "prepare_controller": True,
+                            },
+                        }
+                    ),
+                )
+                return await _wait_for_command_ack(
+                    ack_pubsub, activation, bot_config.BOT_COMMAND_ACK_TIMEOUT_SECONDS
+                )
+
+            if key_id in native_testnet_keys:
+                from api.native_quarantine_recovery import (
+                    NativeRecoveryBlocked,
+                    prepare_native_testnet_strategy_worker,
+                )
+
+                try:
+                    ready = await prepare_native_testnet_strategy_worker(
+                        current_user, key_id, activate_wallet
+                    )
+                except NativeRecoveryBlocked as exc:
+                    raise HTTPException(exc.status_code, str(exc)) from None
+            else:
+                ready, _ = await activate_wallet()
+            if not ready:
+                raise HTTPException(
+                    status_code=503,
+                    detail="DEX worker could not initialize the wallet",
+                )
+
+        if target_api_key_id and target_api_key_id not in native_worker_keys:
             activate_cmd = {
                 "command": "ACTIVATE_API_KEY",
                 "command_id": uuid.uuid4().hex,
@@ -1063,9 +1231,10 @@ async def start_strategy_instance(
                     "api_key_id": int(leg_b_key.id),
                 },
             }
-            await redis_client.publish(
-                bot_config.REDIS_COMMAND_CHANNEL, json.dumps(leg_b_activate_cmd)
-            )
+            if leg_b_key.id not in native_worker_keys:
+                await redis_client.publish(
+                    bot_config.REDIS_COMMAND_CHANNEL, json.dumps(leg_b_activate_cmd)
+                )
             await redis_client.publish(
                 bot_config.REDIS_COMMAND_CHANNEL, json.dumps(leg_b_command)
             )

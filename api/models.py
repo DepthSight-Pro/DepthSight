@@ -4,8 +4,10 @@ import enum
 import uuid
 from sqlalchemy import (
     Column,
+    CheckConstraint,
     Integer,
     BigInteger,
+    Numeric,
     String,
     Float,
     DateTime,
@@ -17,6 +19,7 @@ from sqlalchemy import (
     Enum,
     Date,
     Index,
+    text,
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
@@ -483,6 +486,144 @@ class Task(Base):
     error_message = Column(String, nullable=True)
     submitted_at = Column(DateTime(timezone=True), server_default=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class CloudComputeJob(Base):
+    __tablename__ = "cloud_compute_jobs"
+
+    task_id = Column(String, primary_key=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    state = Column(String(16), nullable=False, index=True)
+    request = Column(JSON, nullable=False)
+    task_name = Column(String(100))
+    resource_class = Column(String(16))
+    parent_task_id = Column(String, index=True)
+    result_artifact = Column(String)
+    priority = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    queue_until = Column(DateTime(timezone=True), nullable=False)
+    deadline = Column(DateTime(timezone=True))
+    launch_config = Column(JSON)
+    execution_ref = Column("task_arn", String)
+    attempts = Column(Integer, nullable=False, default=0)
+    claimed_at = Column(DateTime(timezone=True))
+    heartbeat_at = Column(DateTime(timezone=True))
+    cancel_requested = Column(Boolean, nullable=False, default=False)
+    reserved_microusd = Column(Integer, nullable=False)
+    spent_microusd = Column(Integer, nullable=False, default=0)
+    rate_microusd_hour = Column(Integer, nullable=False)
+    execution_seconds = Column(Integer, nullable=False)
+    stopped_at = Column(DateTime(timezone=True), index=True)
+    observed_seconds = Column(Integer)
+
+
+class TradingAccountOwner(Base):
+    __tablename__ = "trading_account_owners"
+
+    api_key_id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    account_scope = Column(String(80), unique=True)
+    worker = Column(String(64), nullable=False, index=True)
+    generation = Column(Integer, nullable=False)
+    token = Column(String(32))
+    requested_worker = Column(String(64))
+    state = Column(String(16), nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+    checkpoint = Column(JSON)
+    checkpoint_at = Column(DateTime(timezone=True))
+    runtime_scope = Column(String(64))
+
+
+class TradingHedgeLeg(Base):
+    __tablename__ = "trading_hedge_legs"
+
+    user_id = Column(Integer, primary_key=True)
+    key_id = Column(Integer, primary_key=True)
+    entry_id = Column(String(96), primary_key=True)
+    group_ref = Column(String(64), nullable=False)
+    symbol = Column(String(64), nullable=False)
+    generation = Column(Integer, nullable=False)
+    entered_at = Column(DateTime(timezone=True), nullable=False)
+    quantity = Column(Numeric(38, 18), nullable=False)
+    __table_args__ = (
+        Index(
+            "ix_trading_hedge_legs_group",
+            "user_id",
+            "key_id",
+            "group_ref",
+            "symbol",
+            "entered_at",
+        ),
+    )
+
+
+class TradingHedgeClose(Base):
+    __tablename__ = "trading_hedge_closes"
+
+    user_id = Column(Integer, primary_key=True)
+    request_id = Column(String(32), primary_key=True)
+    target_key_id = Column(Integer, nullable=False)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    acknowledged_at = Column(DateTime(timezone=True))
+    __table_args__ = (
+        Index(
+            "ix_trading_hedge_pending_target",
+            "user_id",
+            "target_key_id",
+            postgresql_where=text("acknowledged_at IS NULL"),
+        ),
+    )
+
+
+class TradingOrderWrite(Base):
+    __tablename__ = "trading_order_writes"
+
+    api_key_id = Column(Integer, primary_key=True)
+    operation_id = Column(String(96), primary_key=True)
+    user_id = Column(Integer, nullable=False)
+    generation = Column(Integer, nullable=False)
+    operation = Column(String(16), nullable=False)
+    symbol = Column(String(64), nullable=False)
+    exchange_order_ref = Column(String(64))
+    client_order_ref = Column(String(64))
+    is_algo = Column(Boolean, nullable=False)
+    resolved_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_trading_order_unresolved",
+            "api_key_id",
+            postgresql_where=text("resolved_at IS NULL"),
+        ),
+    )
+
+
+class CloudBudgetPolicy(Base):
+    __tablename__ = "cloud_budget_policy"
+
+    id = Column(Integer, primary_key=True)
+    revision = Column(Integer, nullable=False)
+    global_microusd = Column(BigInteger, nullable=False)
+    research_microusd = Column(BigInteger, nullable=False)
+    trading_reserve_microusd = Column(BigInteger, nullable=False)
+    updated_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))
+    updated_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class TradingFleetInstance(Base):
+    __tablename__ = "trading_fleet_instances"
+
+    request_id = Column(String(32), primary_key=True)
+    provider_config = Column(String(256), nullable=False)
+    reference = Column(String(64), unique=True)
+    state = Column(String(16), nullable=False)
+    attempts = Column(Integer, nullable=False)
+    rate_microusd_hour = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False)
+    last_action_at = Column(DateTime(timezone=True), nullable=False)
+    closed_at = Column(DateTime(timezone=True))
 
 
 class BacktestRun(Base):
@@ -1269,6 +1410,37 @@ class HubTelemetryReport(Base):
     mining_multiplier = Column(Float, default=1.0, nullable=False, server_default="1.0")
     reward_tokens = Column(Float, default=0.0, nullable=False)
     epoch_date = Column(Date, nullable=True, index=True)
+
+
+class NativePerpFeeReceipt(Base):
+    """Append-only builder cashflow independently linked to one executed fill."""
+
+    __tablename__ = "native_perp_fee_receipts"
+    payment_id = Column(String(64), primary_key=True)
+    trade_id = Column(String(64), nullable=False)
+    report_id = Column(
+        String(36), ForeignKey("hub_telemetry_reports.id"), nullable=False
+    )
+    venue = Column(String(15), nullable=False)
+    network = Column(String(12), nullable=False)
+    asset = Column(String(70), nullable=False)
+    amount_usdc = Column(Numeric(36, 18), nullable=False)
+    amount_usdt_equiv = Column(Numeric(36, 18), nullable=False)
+    fx_provenance = Column(String(200), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    __table_args__ = (
+        UniqueConstraint("trade_id", name="uq_native_perp_fee_receipts_trade"),
+        CheckConstraint(
+            "network = 'mainnet'", name="ck_native_perp_fee_receipts_mainnet"
+        ),
+        CheckConstraint(
+            "amount_usdc > 0 AND amount_usdt_equiv > 0",
+            name="ck_native_perp_fee_receipts_positive",
+        ),
+        Index("ix_native_perp_fee_receipts_report", "report_id"),
+    )
 
 
 class MiningLedger(Base):

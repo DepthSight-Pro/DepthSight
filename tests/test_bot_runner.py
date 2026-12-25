@@ -7,6 +7,60 @@ import pytest
 import bot_runner
 
 
+async def test_hub_risex_testnet_worker_reads_existing_allowance_for_current_binding(
+    mocker, monkeypatch
+):
+    from bot_module.exchanges.native.catalog import NativeVenueError, network_for
+    from bot_module.exchanges.native.execution import RequestScope
+    from bot_module.exchanges.native.risex_operator import OPERATOR
+
+    monkeypatch.setenv("ACTIVE_TRADING_ENVIRONMENT", "mainnet")
+    monkeypatch.setenv("HUB_NATIVE_TESTNET_TRADING", "true")
+    monkeypatch.setenv("HUB_TRADING_WORKER", "hub")
+    monkeypatch.setenv("HUB_TRADING_AUTOSCALE", "false")
+    owner, delegate = "0x" + "11" * 20, "0x" + "22" * 20
+    row = dict(
+        id="binding",
+        owner=owner,
+        account=owner,
+        delegate=delegate,
+        fee_units=0,
+        builder=None,
+        sealed_key="encrypted",
+        expires_at=0,
+    )
+    linked = mocker.patch(
+        "api.native_wallet_store.WalletStore.linked_worker", return_value=row
+    )
+    mocker.patch.object(bot_runner, "session_scope", return_value=MagicMock())
+    mocker.patch.object(
+        bot_runner.security,
+        "decrypt_data",
+        return_value="native-wallet-pointer:binding",
+    )
+    prepare = mocker.patch("bot_module.exchanges.native.runtime.prepare_native_worker")
+    proof = object()
+    read = AsyncMock(return_value=proof)
+    mocker.patch(
+        "api.native_wallet_operator.risex_operator_reader",
+        return_value=SimpleNamespace(read_existing=read),
+    )
+    user = SimpleNamespace(id=10, role="admin")
+    key = SimpleNamespace(id=21, exchange="risex_testnet", encrypted_api_key="pointer")
+    await bot_runner._prepare_native_key(user, key, object(), object())
+    callback = prepare.await_args.kwargs["operator_budget_reader"]
+    scope = RequestScope(network_for("risex_testnet"), owner, delegate, True, owner)
+    assert await callback(scope, OPERATOR) is proof
+    read.assert_awaited_once_with(scope, OPERATOR)
+    other = RequestScope(scope.network, owner, "0x" + "33" * 20, True, owner)
+    with pytest.raises(NativeVenueError, match="scope mismatch"):
+        await callback(other, OPERATOR)
+    linked.return_value = None
+    with pytest.raises(NativeVenueError, match="wallet binding changed"):
+        await callback(scope, OPERATOR)
+    assert read.await_count == 1
+
+
 def test_plan_allows_live_trading_matches_plan_config():
     assert bot_runner._plan_allows_live_trading("standard") is True
     assert bot_runner._plan_allows_live_trading("pro") is True
@@ -26,9 +80,9 @@ def test_api_key_is_sharded_by_api_key_id():
 async def test_initialize_user_controllers_uses_api_key_sharding(mocker):
     user = SimpleNamespace(id=42, username="live_user", plan="standard")
     active_keys = [
-        SimpleNamespace(id=1, name="key-1"),
-        SimpleNamespace(id=2, name="key-2"),
-        SimpleNamespace(id=3, name="key-3"),
+        SimpleNamespace(id=1, name="key-1", exchange="binance"),
+        SimpleNamespace(id=2, name="key-2", exchange="binance"),
+        SimpleNamespace(id=3, name="key-3", exchange="binance"),
     ]
 
     mocker.patch.object(
@@ -263,6 +317,42 @@ async def test_every_controller_receives_its_own_non_null_db_session(mocker):
 
 
 @pytest.mark.asyncio
+async def test_command_listener_releases_its_session_on_cancellation(monkeypatch):
+    import asyncio
+
+    started = asyncio.Event()
+    released = asyncio.Event()
+    db = SimpleNamespace(close=AsyncMock())
+
+    async def get_db():
+        try:
+            yield db
+        finally:
+            released.set()
+
+    async def listen(session, *_args):
+        assert session is db
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(bot_runner, "get_db", get_db)
+    monkeypatch.setattr(bot_runner, "_run_command_listener", listen)
+    task = asyncio.create_task(
+        bot_runner._run_command_listener_with_own_session(
+            object(), object(), None, 0, 1
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert released.is_set()
+    db.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_command_listener_activate_api_key_uses_its_db_session(mocker):
     """ACTIVATE_API_KEY must dereference a real session, not None.
 
@@ -338,7 +428,7 @@ async def test_initialize_controller_releases_bootstrap_pin(mocker):
     mocker.patch.object(
         bot_runner.security, "decrypt_data", MagicMock(return_value="x")
     )
-    mocker.patch.object(
+    create_executor = mocker.patch.object(
         bot_runner, "create_exchange_executor", MagicMock(return_value=MagicMock())
     )
     mocker.patch.object(bot_runner, "DataConsumer", MagicMock(return_value=MagicMock()))
@@ -349,6 +439,7 @@ async def test_initialize_controller_releases_bootstrap_pin(mocker):
     )
     cfg = MagicMock()
     cfg.model_dump = MagicMock(return_value={})
+    cfg.exchange_settings = {"hyperliquid": None}
     mocker.patch.object(bot_runner.crud, "get_config", AsyncMock(return_value=cfg))
     rm = MagicMock()
     rm.initialize = AsyncMock()
@@ -361,6 +452,7 @@ async def test_initialize_controller_releases_bootstrap_pin(mocker):
     mocker.patch.object(bot_runner, "user_controllers", {})
 
     db = AsyncMock()
+    db.get.return_value = None
     user = SimpleNamespace(id=7, username="pin_user")
     key = SimpleNamespace(
         id=9,
@@ -373,6 +465,7 @@ async def test_initialize_controller_releases_bootstrap_pin(mocker):
         user, key, db, object(), object(), None
     )
     assert ok is True
+    assert create_executor.call_args.kwargs["builder_fee_rate"] is None
     db.commit.assert_awaited_once()
 
 
@@ -388,17 +481,27 @@ async def test_initialize_controller_failure_releases_the_pinned_connection(mock
     mocker.patch.object(
         bot_runner.security, "decrypt_data", MagicMock(return_value="x")
     )
+    opened = [SimpleNamespace(close=AsyncMock()) for _ in range(2)]
     mocker.patch.object(
-        bot_runner, "create_exchange_executor", MagicMock(return_value=MagicMock())
+        bot_runner,
+        "create_exchange_executor",
+        MagicMock(side_effect=opened),
     )
     mocker.patch.object(bot_runner, "DataConsumer", MagicMock(return_value=MagicMock()))
     mocker.patch.object(
-        bot_runner.crud,
-        "get_user_by_id",
-        AsyncMock(side_effect=RuntimeError("db timeout")),
+        bot_runner,
+        "RiskManager",
+        MagicMock(side_effect=RuntimeError("db timeout")),
     )
 
+    mocker.patch.object(bot_runner.crud, "get_config", AsyncMock(return_value=None))
+    mocker.patch.object(
+        bot_runner,
+        "PaperTradingExecutor",
+        return_value=SimpleNamespace(initialize_equity_tracking=AsyncMock()),
+    )
     db = AsyncMock()
+    db.get.return_value = None
     user = SimpleNamespace(id=7, username="pin_user")
     key = SimpleNamespace(
         id=9,
@@ -412,6 +515,8 @@ async def test_initialize_controller_failure_releases_the_pinned_connection(mock
     )
     assert ok is False
     db.rollback.assert_awaited()
+    for executor in opened:
+        executor.close.assert_awaited_once()
 
 
 def test_worker_main_installs_loadtest_shim(mocker, monkeypatch):
@@ -539,6 +644,28 @@ async def test_pool_telemetry_publishes_fleet_gauges(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_hub_fleet_telemetry_reports_load_and_memory(monkeypatch):
+    from api.fleet_capacity import FLEET_KEY_TTL_SECONDS, FLEET_RESOURCE_KEY_PREFIX
+
+    monkeypatch.setenv("HUB_TRADING_TELEMETRY", "true")
+    monkeypatch.setattr(bot_runner.socket, "gethostname", lambda: "test-worker")
+    monkeypatch.setattr(bot_runner, "_count_running_strategy_instances", lambda: 4)
+    redis_client = AsyncMock()
+
+    await bot_runner._log_pool_telemetry_once(shard_id=0, redis_client=redis_client)
+
+    resources = redis_client.set.await_args
+    assert resources.args[0] == f"{FLEET_RESOURCE_KEY_PREFIX}test-worker:0"
+    assert resources.kwargs["ex"] == FLEET_KEY_TTL_SECONDS
+    sample = json.loads(resources.args[1])
+    assert sample["strategy_instances"] == 4
+    assert sample["worker_rss_bytes"] > 0
+    assert (
+        sample["host_memory_total_bytes"] >= sample["host_memory_available_bytes"] > 0
+    )
+
+
+@pytest.mark.asyncio
 async def test_pool_telemetry_survives_fleet_publish_failure():
     """Telemetry must never break trading - a Redis error is swallowed."""
 
@@ -592,3 +719,79 @@ def test_count_running_strategy_instances_tolerates_partial_controllers(monkeypa
     user_controllers = {1: {10: SimpleNamespace(), 11: None}}
     monkeypatch.setattr(bot_runner, "user_controllers", user_controllers)
     assert bot_runner._count_running_strategy_instances() == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_controller_init_closes_session_without_canary(monkeypatch):
+    closed = []
+
+    async def db_session():
+        try:
+            yield object()
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(bot_runner, "user_controllers", {})
+    monkeypatch.setattr(bot_runner, "_controller_session_gens", {})
+    monkeypatch.setattr(bot_runner, "get_db", db_session)
+    monkeypatch.setattr(
+        bot_runner, "_initialize_controller_for_key", AsyncMock(return_value=False)
+    )
+    assert not await bot_runner._init_controller_with_own_session(
+        SimpleNamespace(id=10), SimpleNamespace(id=20), object(), object(), None
+    )
+    assert closed == [True]
+    assert not bot_runner._controller_session_gens
+
+
+@pytest.mark.asyncio
+async def test_keyed_strategy_command_wakes_idle_controller(monkeypatch):
+    user = SimpleNamespace(id=7)
+    key = SimpleNamespace(id=4)
+    controller = SimpleNamespace(
+        _handle_start_strategy_command=AsyncMock(return_value=True),
+    )
+    controllers = {}
+
+    async def attach(*args):
+        controllers[user.id] = {key.id: controller}
+        return True
+
+    monkeypatch.setattr(bot_runner, "user_controllers", controllers)
+    monkeypatch.setattr(bot_runner, "_lazy_controllers_enabled", lambda: True)
+    monkeypatch.setattr(
+        bot_runner,
+        "_get_sharded_active_api_keys_for_user",
+        AsyncMock(return_value=[key]),
+    )
+    monkeypatch.setattr(bot_runner, "_user_is_live_eligible", lambda user: True)
+    initialize = AsyncMock(side_effect=attach)
+    monkeypatch.setattr(bot_runner, "_init_controller_with_own_session", initialize)
+    ack = AsyncMock()
+    monkeypatch.setattr(bot_runner, "publish_command_ack", ack)
+    payload = {"user_id": user.id, "api_key_id": key.id, "id": "new"}
+    redis = _make_command_pubsub(
+        [
+            {
+                "type": "message",
+                "data": json.dumps(
+                    {
+                        "command": "START_STRATEGY",
+                        "payload": payload,
+                        "command_id": "start",
+                    }
+                ),
+            }
+        ]
+    )
+    await bot_runner._run_command_listener(
+        AsyncMock(get=AsyncMock(return_value=user)),
+        object(),
+        redis,
+        None,
+        0,
+        1,
+    )
+    initialize.assert_awaited_once()
+    controller._handle_start_strategy_command.assert_awaited_once_with(payload)
+    ack.assert_awaited_once_with(redis, "start", status="ok", detail=None)

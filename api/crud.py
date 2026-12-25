@@ -2406,9 +2406,12 @@ async def _evaluate_saved_report(db: AsyncSession, db_report) -> None:
             score_trade_with_reason,
         )
 
+        from bot_module.exchanges.native.mining_scope import is_native_mining_exchange
+
+        native_report = is_native_mining_exchange(db_report.exchange_id)
         cfg = await _get_active_mining_config(db)
         if not cfg or not cfg.is_mining_enabled:
-            db_report.verification_status = "PENDING"
+            db_report.verification_status = "SKIPPED" if native_report else "PENDING"
             await db.commit()
             return
 
@@ -2424,13 +2427,28 @@ async def _evaluate_saved_report(db: AsyncSession, db_report) -> None:
         score, gate_reason = score_trade_with_reason(probe, cfg)
         db_report.score = score
         db_report.verification_error = gate_reason
+        if native_report:
+            # A submission passing local quality checks is still not proof of
+            # execution or builder cashflow. No estimate, points or rewards.
+            db_report.is_verified = False
+            db_report.is_mining_eligible = False
+            db_report.estimated_rebate_usdt = 0.0
+            db_report.verification_status = "PENDING" if score > 0.0 else "SKIPPED"
+            if score > 0.0:
+                db_report.verification_error = (
+                    "Native report awaits independently matched builder cashflow"
+                )
+            await db.commit()
+            return
         if score > 0.0:
             db_report.is_mining_eligible = True
             db_report.estimated_rebate_usdt = _estimate_rebate(probe, cfg)
 
         # Weex/Bybit/OKX/Bitget/Hyperliquid are verifiable on the hub -> let the verifier confirm.
         exch = (db_report.exchange_id or "").lower()
-        is_verifiable = any(ex in exch for ex in ("weex", "bybit", "okx", "bitget", "hyperliquid"))
+        is_verifiable = any(
+            ex in exch for ex in ("weex", "bybit", "okx", "bitget", "hyperliquid")
+        )
         db_report.verification_status = "PENDING" if is_verifiable else "SKIPPED"
         await db.commit()
     except Exception as e:
@@ -2445,8 +2463,11 @@ async def save_hub_telemetry_report(
     db: AsyncSession,
     payload: dict,
     attribution_node_uuid: str,
+    *,
+    native_worker: Optional[Tuple[int, int]] = None,
 ) -> Optional[models.HubTelemetryReport]:
     from api.models import HubTelemetryReport
+    from bot_module.exchanges.native.mining_scope import is_native_mining_exchange
 
     trade_mode = str(payload.get("trade_mode") or "LIVE").upper()
     exch_id = str(payload.get("exchange_id") or "").lower()
@@ -2455,6 +2476,27 @@ async def save_hub_telemetry_report(
             f"[crud] Skipping saving non-live / testnet telemetry report: {exch_id} ({trade_mode})"
         )
         return None
+
+    broker_trade_id = payload.get("broker_trade_id")
+    native_report = is_native_mining_exchange(exch_id)
+    if native_report:
+        from api.native_mining import native_worker_report_reference
+
+        if native_worker is None:
+            return None
+        broker_trade_id = await native_worker_report_reference(
+            db,
+            payload,
+            attribution_node_uuid,
+            user_id=native_worker[0],
+            key_id=native_worker[1],
+        )
+        if not broker_trade_id or await db.scalar(
+            select(HubTelemetryReport.id).where(
+                HubTelemetryReport.broker_trade_id == broker_trade_id
+            )
+        ):
+            return None
 
     db_report = HubTelemetryReport(
         symbol=payload.get("symbol"),
@@ -2473,13 +2515,15 @@ async def save_hub_telemetry_report(
         node_uuid=attribution_node_uuid,
         exchange_id=payload.get("exchange_id"),
         market_type=payload.get("market_type"),
-        broker_trade_id=payload.get("broker_trade_id"),
+        broker_trade_id=broker_trade_id,
         entry_broker_trade_ids=payload.get("entry_broker_trade_ids"),
         close_broker_trade_ids=payload.get("close_broker_trade_ids"),
         trade_volume_usdt=payload.get("trade_volume_usdt"),
         score=0.0,
         is_verified=False,
-        verification_status="LOCAL_ONLY",
+        # Keep trustworthy native observations recoverable after a crash
+        # between the insert and the local evaluator. PENDING is not credit.
+        verification_status="PENDING" if native_report else "LOCAL_ONLY",
         is_mining_eligible=False,
         estimated_rebate_usdt=0.0,
     )

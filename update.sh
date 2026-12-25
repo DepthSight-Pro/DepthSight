@@ -91,14 +91,18 @@ if ! docker info > /dev/null 2>&1; then
     exit 1
 fi
 
-# 2c. Backup .env and the database before touching code or containers
+# 2c. Back up the active settings and DB before touching code or containers.
+source ./infra/compose_mode.sh
+MODE="$(deployment_mode)"
 BACKUP_FILE=".env.bak-$(date +%Y%m%d-%H%M%S)"
-cp .env "$BACKUP_FILE"
+(umask 077; cp .env "$BACKUP_FILE")
 echo -e "${GREEN}[+] .env backup saved to $BACKUP_FILE${NC}"
 # Retention: keep last 5 backups
 ls -t .env.bak-* 2>/dev/null | tail -n +6 | xargs -r rm -f -- || true
 
-# 2d. Dump the Postgres database (best-effort: a failed dump must not block updates)
+# 2d. The AWS Hub update requires a readable dump. Preserve best-effort
+# backups on self-hosted deployments.
+VERIFIED_DB_BACKUP=0
 BACKUP_DIR="$PROJECT_DIR/backups/db"
 mkdir -p "$BACKUP_DIR" 2>/dev/null && chmod 700 "$BACKUP_DIR" 2>/dev/null || true
 if docker inspect -f '{{.State.Running}}' depthsight_postgres 2>/dev/null | grep -q true; then
@@ -110,6 +114,9 @@ if docker inspect -f '{{.State.Running}}' depthsight_postgres 2>/dev/null | grep
         if docker exec depthsight_postgres pg_dump -U "$PG_USER" -d "$PG_DB" -Fc > "$DB_BACKUP" 2>/tmp/depthsight-pgdump.err; then
             chmod 600 "$DB_BACKUP" 2>/dev/null || true
             if [ "$(head -c 5 "$DB_BACKUP" 2>/dev/null)" = "PGDMP" ]; then
+                if [ "$MODE" = aws-cloud ] && docker exec -i depthsight_postgres pg_restore --file=/dev/null < "$DB_BACKUP"; then
+                    VERIFIED_DB_BACKUP=1
+                fi
                 echo -e "${GREEN}[+] DB backup saved to $DB_BACKUP ($(du -h "$DB_BACKUP" 2>/dev/null | cut -f1))${NC}"
             else
                 echo -e "${YELLOW}[!] DB backup looks invalid: $DB_BACKUP (inspect before deleting).${NC}"
@@ -128,7 +135,24 @@ else
     echo -e "${YELLOW}[!] postgres container is not running; skipping DB backup.${NC}"
 fi
 
-# 3. Pull Latest Code (branch is always main)
+# Apply the selected Hub revision without switching to the public installer branch.
+case "$MODE" in
+    aws-cloud)
+        if [ "$VERIFIED_DB_BACKUP" != 1 ]; then
+            echo 'AWS Hub update requires a verified PostgreSQL dump.' >&2
+            exit 1
+        fi
+        deploy_aws_hub
+        date -u +"%Y-%m-%dT%H:%M:%SZ completed" > data/.update_success
+        rm -f data/.update_running data/.update_failed
+        UPDATE_OK=1
+        exit 0
+        ;;
+    self-hosted) ;;
+    *) echo 'Invalid DEPTHSIGHT_DEPLOYMENT.' >&2; exit 1 ;;
+esac
+
+# 3. Pull Latest Code (self-hosted)
 echo -e "${BLUE}[*] Fetching latest updates from GitHub (main)...${NC}"
 if ! git fetch --prune origin main; then
     echo -e "${RED}[!] git fetch origin main failed. Check remote/network.${NC}"

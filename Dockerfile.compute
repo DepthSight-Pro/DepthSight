@@ -1,0 +1,25 @@
+# The Fargate image copies application code explicitly and does not package the
+# private Hub, browser binaries, credentials or historical data.
+FROM python:3.12-slim AS sources
+WORKDIR /app
+COPY api/ ./api/
+COPY bot_module/ ./bot_module/
+COPY infra/ ./infra/
+COPY tasks.py VERSION ./
+RUN useradd --uid 1000 --create-home depthsight && \
+    install -d -o depthsight -g depthsight /app/data /app/data_storage /app/logs
+
+FROM sources AS dispatcher
+RUN pip install --no-cache-dir 'boto3>=1.35,<2' 'asyncpg>=0.30,<1' 'SQLAlchemy[asyncio]>=2,<3'
+USER depthsight
+CMD ["python", "-m", "infra.fargate_dispatcher"]
+
+FROM sources AS turbo
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements.txt ./
+COPY scripts/sequential_portfolio_simulator.py scripts/download_pipeline.py scripts/export_cloud_klines.py ./scripts/
+RUN pip install --no-cache-dir -r requirements.txt
+ENV PYTHONUNBUFFERED=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 NUMBA_NUM_THREADS=1 DB_DISABLE_POOL=true
+USER depthsight
+CMD ["python", "-m", "infra.turbo_worker"]

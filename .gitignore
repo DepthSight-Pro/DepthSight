@@ -26,6 +26,10 @@ backups/
 found_strategies_mtf/
 performance_tests/
 logs_loadtest/
+assets/
+landing/
+promo/
+motion/
 
 # Security and local configs
 .env.loadtest
@@ -34,3 +38,12 @@ gcp_key.json
 docker-compose.legacy.yml
 .agent/
 hub_private/
+.aws-emulator/
+AWSMigrationResearch/
+DepthSightResearch/
+.local-testnet-staging/
+.remotion/
+/infra/aws/depthsight-tokyo-backup.service
+/infra/aws/depthsight-tokyo-backup.timer
+/infra/aws/verify_tokyo_backup.py
+/infra/aws/tokyo-backup.sh

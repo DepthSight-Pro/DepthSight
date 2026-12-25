@@ -1,0 +1,51 @@
+{
+  "family": "depthsight-compute",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "runtimePlatform": {
+    "operatingSystemFamily": "LINUX",
+    "cpuArchitecture": "X86_64"
+  },
+  "cpu": "1024",
+  "memory": "2048",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/DEPTHSIGHT_EXECUTION_ROLE",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/DEPTHSIGHT_COMPUTE_ROLE",
+  "containerDefinitions": [
+    {
+      "name": "turbo",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/depthsight/compute@sha256:REPLACE_WITH_DIGEST",
+      "essential": true,
+      "stopTimeout": 30,
+      "environment": [
+        { "name": "HUB_COMPUTE_MODE", "value": "fargate" },
+        { "name": "POSTGRES_HOST", "value": "HUB_PRIVATE_DB_HOST" },
+        { "name": "POSTGRES_DB", "value": "DEPTHSIGHT_DB_NAME" },
+        { "name": "REDIS_HOST", "value": "HUB_PRIVATE_REDIS_HOST" },
+        { "name": "REDIS_USERNAME", "value": "celery" },
+        { "name": "AWS_DEFAULT_REGION", "value": "REGION" },
+        { "name": "CLOUD_HISTORY_BUCKET", "value": "DEPTHSIGHT_HISTORY_BUCKET" },
+        { "name": "CLOUD_HISTORY_PREFIX", "value": "history" },
+        { "name": "CLOUD_HISTORY_VERSION", "value": "HISTORY_VERSION" },
+        { "name": "CLOUD_HISTORY_MAX_MIB", "value": "4096" },
+        { "name": "CLOUD_ARTIFACT_BUCKET", "value": "DEPTHSIGHT_ARTIFACT_BUCKET" },
+        { "name": "CLOUD_ARTIFACT_PREFIX", "value": "artifacts" },
+        { "name": "RUN_STARTUP_MIGRATIONS", "value": "false" }
+      ],
+      "secrets": [
+        { "name": "POSTGRES_USER", "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/depthsight/compute/POSTGRES_USER" },
+        { "name": "POSTGRES_PASSWORD", "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/depthsight/compute/POSTGRES_PASSWORD" },
+        { "name": "REDIS_PASSWORD", "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/depthsight/compute/REDIS_PASSWORD" },
+        { "name": "API_ENCRYPTION_KEY", "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/depthsight/compute/API_ENCRYPTION_KEY" },
+        { "name": "JWT_SECRET_KEY", "valueFrom": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/depthsight/compute/JWT_SECRET_KEY" }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/depthsight/compute",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "worker"
+        }
+      }
+    }
+  ]
+}

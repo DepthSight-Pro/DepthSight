@@ -55,8 +55,15 @@ import {
 	type KlineInterval,
 } from "@/services/binanceService";
 import { fetchBybitSymbolInfo } from "@/services/bybitService";
-import { fetchExchangeKlinesWithFallback } from "@/services/exchangeKlineService";
-import { exchangeLabels, normalizeExchangeKey } from "@/lib/exchanges";
+import {
+	fetchExchangeKlinesWithFallback,
+	normalizeKlineExchange,
+} from "@/services/exchangeKlineService";
+import {
+	exchangeLabels,
+	normalizeExchangeKey,
+	resolveKlineExchange,
+} from "@/lib/exchanges";
 import type { PositionData } from "@/types/api";
 import { useConfig } from "@/lib/api";
 import { useChartTheme } from "@/lib/chartTheme";
@@ -572,6 +579,12 @@ export const PositionChartModal: React.FC<PositionChartModalProps> = ({
 			position.exchange ?? position.exchange_id,
 		) ?? normalizeExchangeKey(apiKey?.exchange);
 	const exchange = resolvedExchange ?? "binance";
+	const klineExchange = normalizeKlineExchange(
+		resolveKlineExchange(
+			position.exchange_id ?? position.exchange ?? null,
+			apiKey?.exchange,
+		),
+	);
 
 	// Display venue (no "binance" fallback — unknown stays unknown, like elsewhere in the app).
 	const venueRaw = (position.exchange ?? position.exchange_id ?? null) as string | null;
@@ -617,7 +630,7 @@ export const PositionChartModal: React.FC<PositionChartModalProps> = ({
 	}, [isLive, liveMarkPrice, position.pnl, position.entry_price, position.size, position.direction]);
 
 	const [klines, setKlines] = useState<Kline[]>([]);
-	const [klineSource, setKlineSource] = useState<string>(exchange);
+	const [klineSource, setKlineSource] = useState<string>(klineExchange);
 	const [loading, setLoading] = useState(true);
 	const [selectedInterval, setSelectedInterval] = useState<KlineInterval>("1m");
 	const [tickSize, setTickSize] = useState<number | undefined>(undefined);
@@ -709,7 +722,7 @@ export const PositionChartModal: React.FC<PositionChartModalProps> = ({
 		const { klines: data, source } = await fetchExchangeKlinesWithFallback({
 			symbol: position.symbol,
 			interval: selectedInterval,
-			exchange,
+			exchange: klineExchange,
 			startTime,
 			endTime: now,
 		});
@@ -729,7 +742,7 @@ export const PositionChartModal: React.FC<PositionChartModalProps> = ({
 		} finally {
 			if (!silent) setLoading(false);
 		}
-	}, [isOpen, position.symbol, position.entry_time, selectedInterval, exchange, t]);
+	}, [isOpen, position.symbol, position.entry_time, selectedInterval, klineExchange, t]);
 
 	useEffect(() => {
 		loadData();
@@ -3158,12 +3171,12 @@ export const PositionChartModal: React.FC<PositionChartModalProps> = ({
 							</span>
 							<span
 								className="inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-md bg-muted/60 dark:bg-white/[0.04] text-muted-foreground dark:text-white/70 border border-border dark:border-white/10 font-mono"
-								title={`Klines source: ${klineSource}${klineSource !== exchange ? ` (requested ${exchange}, fallback)` : ""}`}
+								title={`Klines source: ${klineSource}${klineSource !== klineExchange ? ` (requested ${klineExchange}, fallback)` : ""}`}
 							>
 								<ExchangeBadge exchange={displayExchange ?? venueRaw} size="xs" />
 								{displayLabel}
-								{klineSource !== exchange ? (
-									<span className="text-amber-500 dark:text-amber-400/80" title={`Klines source: ${klineSource} (requested ${exchange}, fallback)`}>
+								{klineSource !== klineExchange ? (
+									<span className="text-amber-500 dark:text-amber-400/80" title={`Klines source: ${klineSource} (requested ${klineExchange}, fallback)`}>
 										· fallback
 									</span>
 								) : null}

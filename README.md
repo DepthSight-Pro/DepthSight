@@ -171,6 +171,8 @@ curl -sL "https://raw.githubusercontent.com/DepthSight-Pro/DepthSight/main/deplo
 
 The interactive installer will ask for your domain (or default to `<IP>.sslip.io` with auto-SSL via Caddy), and optionally enable Bitcart crypto billing.
 
+This installation runs the API, UI, PWA, PostgreSQL, Redis, trading services and Celery on the same server. It uses the public repository and the local backtest executor by default. AWS credentials and the private central Hub are optional for deployments that explicitly use those components.
+
 ### Updating
 
 You can update DepthSight in two ways:

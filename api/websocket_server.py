@@ -23,6 +23,8 @@ from api import crud
 import os
 from dotenv import load_dotenv
 from api.agent_autopilot import run_autopilot_loop
+from api.cloud_autopilot import enqueue_autopilot, relay_autopilot
+from api.cloud_compute import ComputeUnavailable, uses_cloud_compute
 
 import logging
 
@@ -229,6 +231,7 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(
     """Main WebSocket entry point managing authentication and subscription lifecycle."""
     username = None
     user_id = None
+    autopilot_relay = None
 
     # 1. Authentication
     if not token:
@@ -351,6 +354,45 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(
                 start_date = data.get("start_date")
                 end_date = data.get("end_date")
                 if prompt:
+                    try:
+                        if uses_cloud_compute():
+                            task_id = await enqueue_autopilot(
+                                user_id,
+                                {
+                                    "symbol": symbol,
+                                    "user_prompt": prompt,
+                                    "max_iterations": max_iterations,
+                                    "image_base64": image_base64,
+                                    "image_mime_type": image_mime_type,
+                                    "start_date": start_date,
+                                    "end_date": end_date,
+                                },
+                            )
+                            await websocket.send_json(
+                                {
+                                    "event": "autopilot_status",
+                                    "status": "thinking",
+                                    "message": "Autopilot is queued for cloud compute.",
+                                    "task_id": task_id,
+                                }
+                            )
+                            if autopilot_relay:
+                                autopilot_relay.cancel()
+                            autopilot_relay = asyncio.create_task(
+                                relay_autopilot(websocket, user_id, task_id)
+                            )
+                            continue
+                    except (ComputeUnavailable, HTTPException) as exc:
+                        await websocket.send_json(
+                            {
+                                "event": "autopilot_status",
+                                "status": "error",
+                                "message": exc.detail
+                                if isinstance(exc, HTTPException)
+                                else str(exc),
+                            }
+                        )
+                        continue
                     logger.info(
                         f"User {username} (ID: {user_id}) requested autopilot run (symbol: {symbol}, max_iterations: {max_iterations}, has_image: {bool(image_base64)}, dates: {start_date} to {end_date})."
                     )
@@ -368,6 +410,13 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(
                         )
                     )
 
+            elif action == "autopilot_resume" and isinstance(data.get("task_id"), str):
+                if autopilot_relay:
+                    autopilot_relay.cancel()
+                autopilot_relay = asyncio.create_task(
+                    relay_autopilot(websocket, user_id, data["task_id"])
+                )
+
             elif action == "ping":
                 await websocket.send_json({"action": "pong"})
                 continue
@@ -380,6 +429,9 @@ async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = Query(
             exc_info=True,
         )
     finally:
+        if autopilot_relay:
+            autopilot_relay.cancel()
+            await asyncio.gather(autopilot_relay, return_exceptions=True)
         # 3. Resource cleanup on disconnect
         if websocket in active_listeners:
             listener_count = len(

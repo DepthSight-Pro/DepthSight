@@ -351,7 +351,9 @@ class PlansConfig:
 
         return merged, changed
 
-    async def load_from_db(self, db, max_age_seconds=None) -> bool:
+    async def load_from_db(
+        self, db, max_age_seconds=None, *, persist_defaults=True
+    ) -> bool:
         """Loads plans configuration from the system_settings table if present.
 
         The in-memory copy is trusted for PLANS_DB_REFRESH_TTL_SECONDS (default
@@ -378,7 +380,7 @@ class PlansConfig:
             setting = result.scalar_one_or_none()
             if setting and isinstance(setting.value, dict):
                 merged_value, changed = self._deep_merge_defaults(setting.value)
-                if changed:
+                if changed and persist_defaults:
                     setting.value = merged_value
                     flag_modified(setting, "value")
                     try:

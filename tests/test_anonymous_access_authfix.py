@@ -192,7 +192,9 @@ async def test_hub_ticket_routes_allow_an_admin(
     admin = await _create_user(db_session, "hub_ticket_admin", role="admin")
     admin_client = await authenticated_client_factory(admin)
     async with admin_client:
-        response = await admin_client.get(f"/api/v1/hub/tickets/{owned_ticket}/messages")
+        response = await admin_client.get(
+            f"/api/v1/hub/tickets/{owned_ticket}/messages"
+        )
         assert response.status_code == 200, response.text
         assert any(m["text"] == SECRET_TICKET_TEXT for m in response.json())
 
@@ -357,10 +359,16 @@ async def test_asset_detail_cannot_read_a_file_outside_the_data_root(
     monkeypatch.setattr(simulation_router, "DATA_STORAGE_PATH", data_root)
 
     # This file sits OUTSIDE the data root (it is the parent directory).
-    pd.DataFrame({"time": [1], "open": [1.0], "high": [1.0], "low": [1.0],
-                  "close": [1.0], "volume": [1.0]}).to_parquet(
-        tmp_path / "kline_1m.parquet"
-    )
+    pd.DataFrame(
+        {
+            "time": [1],
+            "open": [1.0],
+            "high": [1.0],
+            "low": [1.0],
+            "close": [1.0],
+            "volume": [1.0],
+        }
+    ).to_parquet(tmp_path / "kline_1m.parquet")
 
     response = await authenticated_client.post(
         "/api/simulation/asset-detail/..", json=ASSET_DETAIL_BODY

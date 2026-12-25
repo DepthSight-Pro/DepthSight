@@ -34,7 +34,14 @@ services:
           "user celery on >$${REDIS_CELERY_PASSWORD:-$${REDIS_PASSWORD}} ~* &* +@all" \
           "user market_data on >$${REDIS_MARKET_DATA_PASSWORD:-$${REDIS_PASSWORD}} ~* &* +@all" \
           > /tmp/users.acl
-        exec redis-server --aclfile /tmp/users.acl --appendonly yes
+        if [ -n "$${REDIS_RESEARCH_PASSWORD:-}" ]; then
+          for trusted in "$${REDIS_PASSWORD:-}" "$${REDIS_API_PASSWORD:-}" "$${REDIS_BOT_PASSWORD:-}" "$${REDIS_WEBSOCKET_PASSWORD:-}" "$${REDIS_CELERY_PASSWORD:-}" "$${REDIS_MARKET_DATA_PASSWORD:-}"; do
+            test "$$trusted" != "$${REDIS_RESEARCH_PASSWORD}"
+          done
+          printf "%s\n" "user research on >$${REDIS_RESEARCH_PASSWORD} ~celery-task-meta-* ~cloud:* ~simulation-inspector:* ~simulation-inspector-events:* ~quota:* ~usage:* ~usage_quota:* ~concurrent_tasks:user:* &celery-task-meta-* &genetic-progress:* +ping +select +client|setinfo +get +set +setex +mget +exists +incr +decr +expire +ttl +lpush +rpush +lrange +publish +subscribe +unsubscribe +psubscribe +punsubscribe +multi +exec +discard +watch +unwatch" >> /tmp/users.acl
+        fi
+        exec redis-server --aclfile /tmp/users.acl --appendonly yes \
+          --maxmemory "$${REDIS_MAXMEMORY:-0}" --maxmemory-policy noeviction
       '
     volumes:
       - redis_data:/data

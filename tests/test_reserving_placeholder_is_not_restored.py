@@ -3,15 +3,13 @@
 A `RESERVING` position is an in-process mutex and must never outlive its process.
 """
 
-import asyncio
 import logging
 import pytest
 
-from bot_module.controller import LivePosition, TradingController
+from bot_module.controller import LivePosition
 
 from .test_paper_exit_orders_survive_restart import (
     SYMBOL,
-    USER_ID,
     _build_controller,
 )
 
@@ -52,9 +50,9 @@ async def test_reserving_placeholder_is_not_restored_from_redis():
 
     snapshot = controller.redis_client._snapshot
     raw = snapshot["active_positions"]
-    assert any(
-        v.get("status") == "RESERVING" for v in raw.values()
-    ), f"test setup is wrong: no RESERVING record in {raw}"
+    assert any(v.get("status") == "RESERVING" for v in raw.values()), (
+        f"test setup is wrong: no RESERVING record in {raw}"
+    )
 
     await controller._load_runtime_state()
 
@@ -109,9 +107,7 @@ async def test_resaving_state_does_not_persist_a_reservation():
     ), f"unexpected snapshot shape: {controller.redis_client._snapshot}"
 
     written = controller.redis_client._snapshot["active_positions"]
-    assert not any(
-        v.get("status") == "RESERVING" for v in written.values()
-    ), (
+    assert not any(v.get("status") == "RESERVING" for v in written.values()), (
         f"_save_runtime_state persisted a RESERVING placeholder: {written}. "
         f"It must be filtered out, or the record comes back on every restart."
     )
@@ -133,4 +129,3 @@ async def test_a_real_open_position_still_restores():
     )
     assert restored.status == "OPEN"
     assert (restored.remaining_quantity or 0.0) > 0
-

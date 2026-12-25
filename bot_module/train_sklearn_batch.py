@@ -57,6 +57,7 @@ RAW_FEATURES_JSON_COLUMN = "raw_features_json"
 NON_FEATURE_COLUMNS_IN_CSV = [
     "timestamp_signal",
     "timestamp_close",
+    "strategy",
     "client_order_id",
     "symbol",
     "direction",
@@ -111,7 +112,10 @@ def load_training_data(
         return None
     try:
         logger.info(f"{log_prefix} Loading training data from: {file_path}")
-        df = pd.read_csv(file_path, header=0, low_memory=False)
+        if file_path.suffix.lower() == ".parquet":
+            df = pd.read_parquet(file_path)
+        else:
+            df = pd.read_csv(file_path, header=0, low_memory=False)
         logger.info(f"{log_prefix} Initial rows loaded: {len(df)}")
 
         if df.empty:
@@ -134,7 +138,7 @@ def load_training_data(
 
         if target_col not in df.columns:
             logger.error(
-                f"{log_prefix} Target column '{target_col}' not found in CSV. Cannot train."
+                f"{log_prefix} Target column '{target_col}' not found. Cannot train."
             )
             return None
 
@@ -370,6 +374,7 @@ def train_evaluate_sklearn_model(
     random_search_iterations: int = 10,
     t0_train: Optional[pd.Series] = None,
     t1_train: Optional[pd.Series] = None,
+    save_best_model=None,
 ):
     logger.info(f"--- Training {model_name} with {len(feature_names)} features ---")
     start_time = time.time()
@@ -483,6 +488,8 @@ def train_evaluate_sklearn_model(
     roc_auc_test = roc_auc_score(y_test, y_pred_test_proba)
     logloss_test = log_loss(y_test, y_pred_test_proba)
     cm_test = confusion_matrix(y_test, y_pred_test_labels)
+    if save_best_model is not None:
+        save_best_model(best_model)
 
     tn, fp, fn, tp = 0, 0, 0, 0
     if cm_test.size == 4:
@@ -740,6 +747,15 @@ def run_sklearn_training_from_config(config: Dict[str, Any]):
         }
     )
 
+    product_model = {
+        "XGBoost": "XGBClassifier",
+        "Sklearn RandomForest": "RandomForestClassifier",
+    }.get(config.get("model_type"))
+    if product_model:
+        if product_model not in models_to_test:
+            raise ValueError(f"Training dependency for {product_model} is unavailable")
+        models_to_test = {product_model: models_to_test[product_model]}
+
     all_results = []
 
     # Step 5: Data loading
@@ -797,6 +813,23 @@ def run_sklearn_training_from_config(config: Dict[str, Any]):
     X_train_scaled_df = pd.DataFrame(X_train_scaled_np, columns=X_train.columns)
     X_test_scaled_df = pd.DataFrame(X_test_scaled_np, columns=X_test.columns)
 
+    save_best_model = None
+    if product_model and config.get("model_out"):
+        from joblib import dump
+        from sklearn.pipeline import Pipeline
+
+        model_path = Path(config["model_out"])
+
+        def save_best_model(estimator):
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            pipeline = Pipeline(
+                [
+                    ("scaler", scaler.set_output(transform="pandas")),
+                    ("model", estimator),
+                ]
+            )
+            dump({"model": pipeline, "features": actual_features_used}, model_path)
+
     spw = calculate_scale_pos_weight(y_train)
 
     # Step 7: Model training and evaluation loop
@@ -830,8 +863,12 @@ def run_sklearn_training_from_config(config: Dict[str, Any]):
                 random_search_iterations=config.get("random_search_iters", 20),
                 t0_train=t0_train,
                 t1_train=t1_train,
+                save_best_model=save_best_model,
             )
             model_results["feature_set_name_key"] = fs_name_from_config
+            if product_model:
+                model_results["active_features"] = json.dumps(actual_features_used)
+                model_results["total_steps"] = len(X_train)
             all_results.append(model_results)
         except Exception as e_model_train:
             logger.error(

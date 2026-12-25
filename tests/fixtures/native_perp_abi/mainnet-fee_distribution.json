@@ -1,0 +1,89 @@
+{
+  "source": "https://fullnode.mainnet.aptoslabs.com/v1/accounts/0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06/module/fee_distribution",
+  "network": "mainnet",
+  "chain_id": 1,
+  "ledger_version": "8550263557",
+  "bytecode_sha256": "65b07300a059403a074807f8e712204210456fbb647f60768ebabe3d891e23b1",
+  "module": "fee_distribution",
+  "package": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06",
+  "structs": [
+    {
+      "name": "FeeDistribution",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": true,
+      "abilities": [
+        "copy",
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "RegularTrade_V1",
+          "fields": [
+            {
+              "name": "balance_type",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalanceType"
+            },
+            {
+              "name": "position_fee_delta",
+              "type": "i64"
+            },
+            {
+              "name": "treasury_fee_delta",
+              "type": "i64"
+            },
+            {
+              "name": "builder_or_referrer_fees",
+              "type": "0x1::option::Option<0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::fee_distribution::FeeWithDestination>"
+            }
+          ]
+        },
+        {
+          "name": "MarginCall_V1",
+          "fields": [
+            {
+              "name": "balance_type",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalanceType"
+            },
+            {
+              "name": "position_fee_delta",
+              "type": "i64"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "FeeWithDestination",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": true,
+      "abilities": [
+        "copy",
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "V1",
+          "fields": [
+            {
+              "name": "address",
+              "type": "address"
+            },
+            {
+              "name": "fees",
+              "type": "u64"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "functions": []
+}

@@ -1,0 +1,728 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: DepthSight compact Hub and on-demand compute. Persistent stores are retained.
+
+Parameters:
+  HubBundle:
+    Type: String
+    Description: Active Lightsail x86 bundle with 4 GB RAM and public IPv4.
+  HubBlueprint:
+    Type: String
+    Default: ubuntu_24_04
+  HubKeyPair:
+    Type: String
+    Description: Existing Lightsail SSH key name in this region.
+  AdminSshCidr:
+    Type: String
+    AllowedPattern: '[0-9.]+/(?:2[4-9]|3[0-2])'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Regional default VPC peered with Lightsail.
+  WorkerSubnet:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(subnet-[a-f0-9]+)?$'
+    Description: Existing dedicated subnet. Leave empty to create one with WorkerSubnetCidr.
+  WorkerSubnetCidr:
+    Type: String
+    Default: 172.31.240.0/24
+    AllowedPattern: '^[0-9.]+/(?:2[0-8])$'
+  ComputeImageDigest:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(sha256:[0-9a-f]{64})?$'
+  PipelineImageDigest:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(sha256:[0-9a-f]{64})?$'
+    Description: Optional independent image revision for the isolated history worker.
+  LegacyResearchDispatchEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Allow legacy shared-credential research task launches for isolated acceptance stacks only.
+  HistoryVersion:
+    Type: String
+    Default: initial
+    AllowedPattern: '[A-Za-z0-9_-]+'
+  HistoryAutoPublishEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Allow the dedicated dispatcher to publish verified history.
+  ArtifactBrowserOrigin:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[A-Za-z0-9.-]+(:[0-9]+)?$'
+    Description: Exact public web origin allowed to read signed result objects.
+  EnterpriseArtifactOrigin:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https://[A-Za-z0-9.-]+(:[0-9]+)?$'
+    Description: Optional Enterprise HTTPS endpoint for artifact grants.
+  LargeResultOffloadMiB:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 128
+    Description: Store eligible completed results above this threshold in object storage. Zero disables offload.
+  ConfirmationModelFile:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9_-]+\.(joblib|pkl))?$'
+  SimulationOracleFile:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9_-]+\.(joblib|pkl))?$'
+  VertexCredentials:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Inject the optional Vertex AI service account JSON from SSM.
+  BillingReadPolicyEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['false', 'true']
+    Description: Create an unattached policy for an optional read-only billing operator.
+  DatabaseName:
+    Type: String
+    Default: depthsight_db
+    AllowedPattern: '[A-Za-z0-9_]+'
+  TradingAmi:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(ami-[a-f0-9]+)?$'
+  TradingInstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedPattern: '^t3a?\.(nano|micro|small|medium|large|xlarge|2xlarge)$'
+  TradingWorkerEnvironment:
+    Type: String
+    Default: testnet
+    AllowedValues: [testnet, mainnet]
+
+Conditions:
+  HasCompute: !Not [!Equals [!Ref ComputeImageDigest, '']]
+  HasPipelineImage: !Not [!Equals [!Ref PipelineImageDigest, '']]
+  AllowLegacyResearchDispatch: !Equals [!Ref LegacyResearchDispatchEnabled, 'true']
+  HasVertexCredentials: !Equals [!Ref VertexCredentials, 'true']
+  HasBillingReadPolicy: !Equals [!Ref BillingReadPolicyEnabled, 'true']
+  HasHistoryPublisher: !Equals [!Ref HistoryAutoPublishEnabled, 'true']
+  HasArtifactBrowserOrigin: !Not [!Equals [!Ref ArtifactBrowserOrigin, '']]
+  HasEnterpriseArtifactOrigin: !Not [!Equals [!Ref EnterpriseArtifactOrigin, '']]
+  HasTradingTemplate: !Not [!Equals [!Ref TradingAmi, '']]
+  CreateWorkerSubnet: !Equals [!Ref WorkerSubnet, '']
+
+Resources:
+  Hub:
+    Type: AWS::Lightsail::Instance
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      InstanceName: !Sub '${AWS::StackName}-hub'
+      BundleId: !Ref HubBundle
+      BlueprintId: !Ref HubBlueprint
+      KeyPairName: !Ref HubKeyPair
+      Networking:
+        Ports:
+          - {FromPort: 22, ToPort: 22, Protocol: tcp, AccessType: Public, Cidrs: [!Ref AdminSshCidr]}
+          - {FromPort: 80, ToPort: 80, Protocol: tcp, AccessType: Public, Cidrs: ['0.0.0.0/0']}
+          - {FromPort: 443, ToPort: 443, Protocol: tcp, AccessType: Public, Cidrs: ['0.0.0.0/0']}
+  HubAddress:
+    Type: AWS::Lightsail::StaticIp
+    DependsOn: Hub
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      StaticIpName: !Sub '${AWS::StackName}-hub-ip'
+      AttachedTo: !Sub '${AWS::StackName}-hub'
+
+  ComputeCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      CapacityProviders: [FARGATE, FARGATE_SPOT]
+  ComputeRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration: {ScanOnPush: true}
+  ComputeLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+  WorkerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DepthSight outbound-only compute network
+      VpcId: !Ref VpcId
+  PipelineWorkerGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: DepthSight history pipeline HTTPS egress only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+  DedicatedWorkerSubnet:
+    Type: AWS::EC2::Subnet
+    Condition: CreateWorkerSubnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: !Ref WorkerSubnetCidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub '${AWS::StackName}-workers'}
+  TradingGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasTradingTemplate
+    Properties:
+      GroupDescription: DepthSight outbound-only trading network
+      VpcId: !Ref VpcId
+  TradingWorkerRole:
+    Type: AWS::IAM::Role
+    Condition: HasTradingTemplate
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ReadTestnetRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/trading/${TradingWorkerEnvironment}-env'
+  TradingWorkerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: HasTradingTemplate
+    Properties:
+      Roles: [!Ref TradingWorkerRole]
+
+  History:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortMultipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}
+  Artifacts:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      CorsConfiguration: !If
+        - HasArtifactBrowserOrigin
+        - CorsRules:
+            - AllowedMethods: [GET, HEAD]
+              AllowedOrigins: [!Ref ArtifactBrowserOrigin]
+              MaxAge: 300
+        - !Ref AWS::NoValue
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortMultipart
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}
+  HistoryCandidates:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireStaging
+            Status: Enabled
+            Prefix: candidates/
+            ExpirationInDays: 14
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 2}
+
+  ComputeExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ContainerStartup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt ComputeRepository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ComputeLogs.Arn
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_USER'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_PASSWORD'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/REDIS_PASSWORD'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/VERTEX_CREDENTIALS_JSON'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/HUB_ENTERPRISE_OBJECT_TOKEN'
+  ComputeTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ComputeObjects
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${History.Arn}/history/*'
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub '${Artifacts.Arn}/artifacts/*'
+  DispatcherPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Attach only to the Hub dispatcher's dedicated principal.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ecs:RunTask
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-pipeline:*'
+              - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-research:*'
+              - !If
+                - AllowLegacyResearchDispatch
+                - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-compute:*'
+                - !Ref 'AWS::NoValue'
+              - !If
+                - AllowLegacyResearchDispatch
+                - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/${AWS::StackName}-ai:*'
+                - !Ref 'AWS::NoValue'
+            Condition:
+              ArnEquals: {'ecs:cluster': !GetAtt ComputeCluster.Arn}
+              StringEquals:
+                'aws:ResourceTag/DepthSightExecutionBoundary': !Ref 'AWS::StackName'
+                'aws:RequestTag/DepthSightComputeDeployment': !Ref 'AWS::StackName'
+              BoolIfExists: {'ecs:enable-execute-command': 'false'}
+          - Effect: Allow
+            Action: [ecs:StopTask, ecs:DescribeTasks]
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${ComputeCluster}/*'
+          - Effect: Allow
+            Action: ecs:ListTasks
+            Resource: '*'
+            Condition: {ArnEquals: {'ecs:cluster': !GetAtt ComputeCluster.Arn}}
+          - Effect: Allow
+            Action: ecs:TagResource
+            Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/${ComputeCluster}/*'
+            Condition: {StringEquals: {'ecs:CreateAction': RunTask}}
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !GetAtt PipelineExecutionRole.Arn
+              - !If [AllowLegacyResearchDispatch, !GetAtt ComputeExecutionRole.Arn, !Ref 'AWS::NoValue']
+              - !If [AllowLegacyResearchDispatch, !GetAtt ComputeTaskRole.Arn, !Ref 'AWS::NoValue']
+            Condition: {StringEquals: {'iam:PassedToService': ecs-tasks.amazonaws.com}}
+          - !If
+            - HasHistoryPublisher
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: [!GetAtt History.Arn, !GetAtt HistoryCandidates.Arn]
+            - !Ref 'AWS::NoValue'
+          - !If
+            - HasHistoryPublisher
+            - Effect: Allow
+              Action: s3:GetObject
+              Resource:
+                - !Sub '${History.Arn}/history/*'
+                - !Sub '${HistoryCandidates.Arn}/candidates/*'
+            - !Ref 'AWS::NoValue'
+          - !If
+            - HasHistoryPublisher
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource:
+                - !Sub '${History.Arn}/history/overlay-*/*'
+                - !Sub '${History.Arn}/history/active.json'
+            - !Ref 'AWS::NoValue'
+  HubObjectPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Attach only to the Hub application's object storage principal.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt History.Arn
+            Condition:
+              StringLike: {'s3:prefix': 'history/*'}
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${History.Arn}/history/*'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:DeleteObject]
+            Resource: !Sub '${Artifacts.Arn}/artifacts/*'
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource:
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/result.json'
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/trades.ndjson'
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/manifest.json'
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/dataset.parquet'
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/model.*'
+              - !Sub '${Artifacts.Arn}/artifacts/*/*/report.*'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub '${HistoryCandidates.Arn}/candidates/*'
+  EnterpriseObjectsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasEnterpriseArtifactOrigin
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${History.Arn}/history/*'
+          - Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub '${Artifacts.Arn}/artifacts/*'
+  BillingReadPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasBillingReadPolicy
+    Properties:
+      Description: Optional operator access to billing and credits, without infrastructure writes.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [ce:GetCostAndUsage, billing:GetBillingViewData]
+            Resource: '*'
+          - Effect: Allow
+            Action: billing:GetCredits
+            Resource: '*'
+          - Effect: Allow
+            Action: budgets:ViewBudget
+            Resource: !Sub 'arn:${AWS::Partition}:budgets::${AWS::AccountId}:budget/*'
+  TradingCanaryPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: HasTradingTemplate
+    Properties:
+      Description: Dedicated principal for this stack's isolated EC2 testnet fleet.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [ec2:DescribeInstances, ec2:DescribeLaunchTemplateVersions, ec2:DescribeImages]
+            Resource: '*'
+            Condition: {StringEquals: {'aws:RequestedRegion': !Ref 'AWS::Region'}}
+          - Effect: Allow
+            Action: ec2:RunInstances
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                'ec2:LaunchTemplate': !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TradingLaunchTemplate}'
+              Bool: {'ec2:IsLaunchTemplateResource': 'true'}
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition:
+              StringEquals: {'ec2:CreateAction': RunInstances, 'aws:RequestTag/DepthSightTradingFleet': !Ref 'AWS::StackName'}
+          - Effect: Allow
+            Action: ec2:TerminateInstances
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition: {StringEquals: {'ec2:ResourceTag/DepthSightTradingFleet': !Ref 'AWS::StackName'}}
+          - Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt TradingWorkerRole.Arn
+            Condition: {StringEquals: {'iam:PassedToService': ec2.amazonaws.com}}
+  ComputeDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasCompute
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags:
+        - {Key: DepthSightExecutionBoundary, Value: !Ref 'AWS::StackName'}
+      Family: !Sub '${AWS::StackName}-compute'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !GetAtt ComputeExecutionRole.Arn
+      TaskRoleArn: !GetAtt ComputeTaskRole.Arn
+      ContainerDefinitions:
+        - Name: turbo
+          Essential: true
+          StopTimeout: 30
+          Image: !Sub '${ComputeRepository.RepositoryUri}@${ComputeImageDigest}'
+          Environment:
+            - {Name: HUB_COMPUTE_MODE, Value: fargate}
+            - {Name: HUB_COMPUTE_STRICT_ROLE, Value: 'true'}
+            - {Name: POSTGRES_HOST, Value: !GetAtt Hub.PrivateIpAddress}
+            - {Name: POSTGRES_DB, Value: !Ref DatabaseName}
+            - {Name: REDIS_HOST, Value: !GetAtt Hub.PrivateIpAddress}
+            - {Name: REDIS_USERNAME, Value: research}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: CLOUD_HISTORY_BUCKET, Value: !Ref History}
+            - {Name: CLOUD_HISTORY_PREFIX, Value: history}
+            - {Name: CLOUD_HISTORY_VERSION, Value: !Ref HistoryVersion}
+            - {Name: CLOUD_CONFIRMATION_MODEL_FILE, Value: !Ref ConfirmationModelFile}
+            - {Name: CLOUD_SIMULATION_ORACLE_FILE, Value: !Ref SimulationOracleFile}
+            - {Name: CLOUD_HISTORY_PIPELINE_BUCKET, Value: !Ref HistoryCandidates}
+            - {Name: CLOUD_HISTORY_MAX_MIB, Value: '4096'}
+            - {Name: CLOUD_ARTIFACT_BUCKET, Value: !Ref Artifacts}
+            - {Name: CLOUD_ARTIFACT_PREFIX, Value: artifacts}
+            - !If
+              - HasEnterpriseArtifactOrigin
+              - {Name: CLOUD_ARTIFACT_STORAGE_SCHEME, Value: enterprise}
+              - !Ref 'AWS::NoValue'
+            - !If
+              - HasEnterpriseArtifactOrigin
+              - {Name: HUB_ENTERPRISE_ORIGIN, Value: !Ref EnterpriseArtifactOrigin}
+              - !Ref 'AWS::NoValue'
+            - !If
+              - HasEnterpriseArtifactOrigin
+              - {Name: HUB_ENTERPRISE_DEPLOYMENT, Value: !Ref 'AWS::StackName'}
+              - !Ref 'AWS::NoValue'
+            - {Name: CLOUD_RESULT_OFFLOAD_MIB, Value: !Sub '${LargeResultOffloadMiB}'}
+            - {Name: RUN_STARTUP_MIGRATIONS, Value: 'false'}
+          Secrets:
+            - Name: POSTGRES_USER
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_USER'
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_PASSWORD'
+            - Name: REDIS_PASSWORD
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/REDIS_PASSWORD'
+            - !If
+              - HasEnterpriseArtifactOrigin
+              - Name: HUB_ENTERPRISE_OBJECT_TOKEN
+                ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/HUB_ENTERPRISE_OBJECT_TOKEN'
+              - !Ref 'AWS::NoValue'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ComputeLogs
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: worker
+  AIComputeDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasCompute
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags:
+        - {Key: DepthSightExecutionBoundary, Value: !Ref 'AWS::StackName'}
+      Family: !Sub '${AWS::StackName}-ai'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      Cpu: '2048'
+      Memory: '8192'
+      ExecutionRoleArn: !GetAtt ComputeExecutionRole.Arn
+      TaskRoleArn: !GetAtt ComputeTaskRole.Arn
+      ContainerDefinitions:
+        - Name: turbo
+          Essential: true
+          Image: !Sub '${ComputeRepository.RepositoryUri}@${ComputeImageDigest}'
+          Environment:
+            - {Name: HUB_COMPUTE_MODE, Value: fargate}
+            - {Name: HUB_COMPUTE_STRICT_ROLE, Value: 'true'}
+            - {Name: POSTGRES_HOST, Value: !GetAtt Hub.PrivateIpAddress}
+            - {Name: POSTGRES_DB, Value: !Ref DatabaseName}
+            - {Name: REDIS_HOST, Value: !GetAtt Hub.PrivateIpAddress}
+            - {Name: REDIS_USERNAME, Value: research}
+            - {Name: AWS_DEFAULT_REGION, Value: !Ref 'AWS::Region'}
+            - {Name: CLOUD_HISTORY_BUCKET, Value: !Ref History}
+            - {Name: CLOUD_HISTORY_PREFIX, Value: history}
+            - {Name: CLOUD_HISTORY_VERSION, Value: !Ref HistoryVersion}
+            - {Name: CLOUD_ARTIFACT_BUCKET, Value: !Ref Artifacts}
+            - {Name: CLOUD_ARTIFACT_PREFIX, Value: artifacts}
+          Secrets:
+            - Name: POSTGRES_USER
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_USER'
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/POSTGRES_PASSWORD'
+            - Name: REDIS_PASSWORD
+              ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/REDIS_PASSWORD'
+            - !If
+              - HasVertexCredentials
+              - Name: CLOUD_VERTEX_CREDENTIALS_JSON
+                ValueFrom: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/depthsight/${AWS::StackName}/compute/VERTEX_CREDENTIALS_JSON'
+              - !Ref 'AWS::NoValue'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ComputeLogs
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: ai
+  PipelineExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ContainerStartup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt ComputeRepository.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ComputeLogs.Arn
+  PipelineDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasCompute
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags:
+        - {Key: DepthSightExecutionBoundary, Value: !Ref 'AWS::StackName'}
+      Family: !Sub '${AWS::StackName}-pipeline'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      Cpu: '2048'
+      Memory: '16384'
+      ExecutionRoleArn: !GetAtt PipelineExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: pipeline
+          Essential: true
+          StopTimeout: 90
+          Image: !If
+            - HasPipelineImage
+            - !Sub '${ComputeRepository.RepositoryUri}@${PipelineImageDigest}'
+            - !Sub '${ComputeRepository.RepositoryUri}@${ComputeImageDigest}'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ComputeLogs
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: pipeline
+  ResearchDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Condition: HasCompute
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags:
+        - {Key: DepthSightExecutionBoundary, Value: !Ref 'AWS::StackName'}
+      Family: !Sub '${AWS::StackName}-research'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      RuntimePlatform: {CpuArchitecture: X86_64, OperatingSystemFamily: LINUX}
+      Cpu: '1024'
+      Memory: '2048'
+      ExecutionRoleArn: !GetAtt PipelineExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: research
+          Essential: true
+          StopTimeout: 90
+          Image: !Sub '${ComputeRepository.RepositoryUri}@${ComputeImageDigest}'
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ComputeLogs
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: research
+  TradingLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: HasTradingTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref TradingAmi
+        InstanceType: !Ref TradingInstanceType
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1, HttpEndpoint: enabled}
+        IamInstanceProfile: {Arn: !GetAtt TradingWorkerProfile.Arn}
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+            Groups: [!GetAtt TradingGroup.GroupId]
+            SubnetId: !If [CreateWorkerSubnet, !Ref DedicatedWorkerSubnet, !Ref WorkerSubnet]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            exec bash /opt/depthsight/infra/aws/trading_worker_bootstrap.sh '${AWS::Region}' '${AWS::StackName}' '${TradingWorkerEnvironment}'
+        Monitoring: {Enabled: false}
+        CreditSpecification: {CpuCredits: standard}
+
+Outputs:
+  HubInstance: {Value: !Sub '${AWS::StackName}-hub'}
+  HubIpv4: {Value: !GetAtt HubAddress.IpAddress}
+  HubPrivateIp: {Value: !GetAtt Hub.PrivateIpAddress}
+  ComputeClusterName: {Value: !Ref ComputeCluster}
+  ComputeRegistry: {Value: !GetAtt ComputeRepository.RepositoryUri}
+  ComputeRepositoryName: {Value: !Ref ComputeRepository}
+  ComputeSubnet: {Value: !If [CreateWorkerSubnet, !Ref DedicatedWorkerSubnet, !Ref WorkerSubnet]}
+  ComputeSecurityGroup: {Value: !GetAtt WorkerGroup.GroupId}
+  PipelineSecurityGroup: {Value: !GetAtt PipelineWorkerGroup.GroupId}
+  ComputeTaskDefinition: {Condition: HasCompute, Value: !Ref ComputeDefinition}
+  PipelineTaskDefinition: {Condition: HasCompute, Value: !Ref PipelineDefinition}
+  ResearchTaskDefinition: {Condition: HasCompute, Value: !Ref ResearchDefinition}
+  AIComputeTaskDefinition: {Condition: HasCompute, Value: !Ref AIComputeDefinition}
+  DispatcherPolicyArn: {Value: !Ref DispatcherPolicy}
+  HubObjectPolicyArn: {Value: !Ref HubObjectPolicy}
+  BillingReadPolicyArn: {Condition: HasBillingReadPolicy, Value: !Ref BillingReadPolicy}
+  HistoryBucket: {Value: !Ref History}
+  ArtifactBucket: {Value: !Ref Artifacts}
+  EnterpriseObjectsPolicyArn: {Condition: HasEnterpriseArtifactOrigin, Value: !Ref EnterpriseObjectsPolicy}
+  PipelineBucket: {Value: !Ref HistoryCandidates}
+  TradingTemplateId: {Condition: HasTradingTemplate, Value: !Ref TradingLaunchTemplate}
+  TradingTemplateVersion: {Condition: HasTradingTemplate, Value: !GetAtt TradingLaunchTemplate.LatestVersionNumber}
+  TradingCanaryPolicyArn: {Condition: HasTradingTemplate, Value: !Ref TradingCanaryPolicy}

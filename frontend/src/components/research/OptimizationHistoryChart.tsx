@@ -59,7 +59,8 @@ export const OptimizationHistoryChart: React.FC<
 > = ({ trials, bestTrialId }) => {
 	const { t } = useTranslation("research"); // Initialize useTranslation
 
-	if (!trials || trials.length === 0) {
+	const scoredTrials = trials.filter((trial) => trial.value !== null);
+	if (scoredTrials.length === 0) {
 		return (
 			<div className="flex items-center justify-center h-[300px] text-muted-foreground">
 				{t("optimizationViewer.noBestTrial")}
@@ -99,9 +100,9 @@ export const OptimizationHistoryChart: React.FC<
 						/>
 						<Scatter
 							name={t("trialsTable.colTrial")}
-							data={trials.filter((t) => t.value != null)}
+							data={scoredTrials}
 						>
-							{trials.map((trial) => (
+							{scoredTrials.map((trial) => (
 								<Cell
 									key={`cell-${trial.trial_number}`}
 									fill={

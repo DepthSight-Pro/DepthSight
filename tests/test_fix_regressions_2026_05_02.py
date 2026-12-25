@@ -2,9 +2,10 @@ import pytest
 import pandas as pd
 import asyncio
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock
 from bot_module.strategy import VisualBuilderStrategy, _get_idx_for_timestamp
-from bot_module.data_consumer import DataConsumer
+from bot_module.data_consumer import DataConsumer, _global_ws_registry
 
 # --- TESTS FOR STRATEGY.PY ---
 
@@ -96,14 +97,15 @@ def test_volume_confirmation_live_index_default():
 
 
 @pytest.mark.asyncio
-async def test_ccxt_pro_ws_optimization():
+async def test_ccxt_pro_ws_optimization(monkeypatch):
     """Check that CCXT Pro WS sends CANDLE_CLOSE only once."""
     consumer = DataConsumer()
     consumer._running = True
 
-    mock_executor = MagicMock()
-    mock_ccxt_pro = AsyncMock()
-    mock_executor._exchange_pro = mock_ccxt_pro
+    stream_id = "ccxt-candle-close-fixture"
+    monkeypatch.setitem(_global_ws_registry, stream_id, {})
+    mock_ccxt_pro = SimpleNamespace(watch_ohlcv=AsyncMock())
+    mock_executor = SimpleNamespace(_exchange_pro=mock_ccxt_pro)
 
     # candle format: [timestamp, open, high, low, close, volume]
     c1_ts = 1700000000000
@@ -111,27 +113,23 @@ async def test_ccxt_pro_ws_optimization():
     c2_ts = 1700000060000
     c2 = [c2_ts, 11.5, 13, 11, 12, 50]
 
-    # Emulate: Two candles arrive at once (the first is closed, the second is open)
-    mock_ccxt_pro.watch_ohlcv.return_value = [c1, c2]
+    # Send the same closed/open candles twice to check close deduplication.
+    async def watch_ohlcv(symbol, timeframe):
+        assert (symbol, timeframe) == ("BTCUSDT", "1m")
+        if mock_ccxt_pro.watch_ohlcv.await_count == 2:
+            consumer._running = False
+        return [c1, c2]
 
+    mock_ccxt_pro.watch_ohlcv.side_effect = watch_ohlcv
     consumer._update_local_cache = AsyncMock()
-
-    # Start and interrupt after a short time
-    task = asyncio.create_task(
+    await asyncio.wait_for(
         consumer._ccxt_pro_data_ws_loop(
-            "BTCUSDT", "kline_1m", "stream_id", "futures", mock_executor
-        )
+            "BTCUSDT", "kline_1m", stream_id, "futures", mock_executor
+        ),
+        timeout=1.0,
     )
-    await asyncio.sleep(0.1)
-    consumer._running = False
-    try:
-        await asyncio.wait_for(task, timeout=1.0)
-    except (asyncio.TimeoutError, Exception):
-        pass
-
+    assert mock_ccxt_pro.watch_ohlcv.await_count == 2
     calls = consumer._update_local_cache.call_args_list
-
-    # There should be at least 2 calls (c1 and c2) in the very first iteration
     assert len(calls) >= 2
 
     # The first candle in the iteration (c1) must be marked as closed (x=True)

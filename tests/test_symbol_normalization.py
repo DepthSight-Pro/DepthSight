@@ -36,8 +36,8 @@ class _Exec(CcxtExecutor):
 CASES_POSITIONAL = [
     # (input, expected) -- OKX swap path
     ("BTCUSDT", "BTC/USDT:USDT"),
-    ("BTC-USDT", "BTC/USDT:USDT"),   # <- the bug
-    ("btc-usdt", "BTC/USDT:USDT"),   # <- and lowercase
+    ("BTC-USDT", "BTC/USDT:USDT"),  # <- the bug
+    ("btc-usdt", "BTC/USDT:USDT"),  # <- and lowercase
     ("ETH-USDT", "ETH/USDT:USDT"),
     ("BTC-USDT-SWAP", "BTC/USDT:USDT"),
 ]

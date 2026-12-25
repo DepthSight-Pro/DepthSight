@@ -630,6 +630,7 @@ def _optuna_objective_global(trial: optuna.Trial, **kwargs) -> float:
                 min_trades_required=min_trades_required,
                 actual_trading_start_dt=actual_start_dt_for_backtest,
                 risk_params=risk_params_for_backtester,
+                backtest_risk_params=risk_params_for_backtester,
                 execution_config=backtester_execution_config,
                 exchange_info=symbol_specific_exchange_info,
                 strategy_defaults=strategy_defaults_all,
@@ -662,7 +663,9 @@ def _optuna_objective_global(trial: optuna.Trial, **kwargs) -> float:
         direction_run_err = optuna_study_config.get("direction", DEFAULT_DIRECTION_TR)
         return -float("inf") if direction_run_err == "maximize" else float("inf")
 
-    num_trades = final_kpis.get("trades", 0)
+    # Turbo returns the trade log separately from its count. Precision returns
+    # the count under "trades".
+    num_trades = final_kpis.get("total_trades", final_kpis.get("trades", 0))
     if num_trades < min_trades_required:
         logger.info(
             f"{log_prefix} Pruning trial: Insufficient trades ({num_trades} < {min_trades_required})."
@@ -1124,6 +1127,12 @@ def _load_local_data_for_process(
         )
         target_path = get_target_path(symbol, data_type_key, timeframe)
         if not target_path.exists():
+            if os.getenv("CLOUD_HISTORY_BUCKET"):
+                from bot_module.cloud_history import read_cloud_history
+
+                return read_cloud_history(
+                    symbol, MARKET_TYPE, data_type_key, start_dt_utc, end_dt_utc
+                )
             logger.warning(f"{log_prefix} Parquet file not found: {target_path}")
             return None
 
@@ -1156,6 +1165,13 @@ def _load_local_data_for_process(
             local_data_path / "binance" / MARKET_TYPE / symbol.upper() / folder_name
         )
         if not base_path.exists():
+            if os.getenv("CLOUD_HISTORY_BUCKET"):
+                from bot_module.cloud_history import read_cloud_history
+
+                frame = read_cloud_history(
+                    symbol, MARKET_TYPE, folder_name, start_dt_utc, end_dt_utc
+                )
+                return frame.loc[frame.index < end_dt_utc]
             logger.warning(
                 f"{log_prefix} Partitioned data base path does not exist: {base_path}"
             )

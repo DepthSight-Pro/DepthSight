@@ -1,0 +1,276 @@
+# Production overlay: docker compose -f docker-compose.yml -f docker-compose.hub.yml
+x-hub-backend-build: &hub-backend-build
+  context: .
+  args:
+    INSTALL_NATIVE_APTOS_SDK: ${HUB_NATIVE_TESTNET_TRADING:-false}
+    INSTALL_NATIVE_APTOS_MAINNET_SDK: ${HUB_INSTALL_NATIVE_APTOS_MAINNET_SDK:-false}
+    NATIVE_MAINNET_TRADING_ENABLED: ${HUB_NATIVE_MAINNET_TRADING:-false}
+
+x-hub-runtime: &hub-runtime
+  HUB_NATIVE_TESTNET_TRADING: ${HUB_NATIVE_TESTNET_TRADING:-false}
+  HUB_NATIVE_MAINNET_TRADING: ${HUB_NATIVE_MAINNET_TRADING:-false}
+  IS_CENTRAL_HUB: "true"
+  RUN_STARTUP_MIGRATIONS: "false"
+  CELERY_SPLIT_QUEUES: "true"
+  HUB_COMPUTE_MODE: ${HUB_COMPUTE_MODE:-local}
+  HUB_COMPUTE_REQUIRE_JOB_ISOLATION: ${HUB_COMPUTE_REQUIRE_JOB_ISOLATION:-true}
+  HUB_ISOLATED_RESEARCH_ACCEPTED: ${HUB_ISOLATED_RESEARCH_ACCEPTED:-}
+  HUB_ISOLATED_RESEARCH_PILOT_USER_ID: ${HUB_ISOLATED_RESEARCH_PILOT_USER_ID:-}
+  HUB_ISOLATED_RESEARCH_PILOT_WORKLOADS: ${HUB_ISOLATED_RESEARCH_PILOT_WORKLOADS:-}
+  SCREENER_BACKGROUND_ENABLED: ${SCREENER_BACKGROUND_ENABLED:-true}
+  CCXT_SHARED_PUBLIC_MARKETS: ${CCXT_SHARED_PUBLIC_MARKETS:-false}
+  CCXT_PUBLIC_MARKET_TTL_SECONDS: ${CCXT_PUBLIC_MARKET_TTL_SECONDS:-3600}
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  DB_DIRECT_DATABASE_URL: ""
+  MINING_SETTLEMENT_ENABLED: ${MINING_SETTLEMENT_ENABLED:-true}
+  DB_POOL_SIZE: ${HUB_DB_POOL_SIZE:-3}
+  DB_MAX_OVERFLOW: ${HUB_DB_MAX_OVERFLOW:-2}
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  NUMEXPR_NUM_THREADS: "1"
+
+x-hub-compute-limits: &hub-compute-limits
+  HUB_COMPUTE_MONTHLY_MICROUSD: ${HUB_COMPUTE_MONTHLY_MICROUSD:-0}
+  HUB_CLOUD_MONTHLY_MICROUSD: ${HUB_CLOUD_MONTHLY_MICROUSD:-10000000}
+  HUB_CLOUD_INFRASTRUCTURE_MICROUSD: ${HUB_CLOUD_INFRASTRUCTURE_MICROUSD:-0}
+  HUB_CLOUD_TRADING_OBLIGATION_MICROUSD: ${HUB_CLOUD_TRADING_OBLIGATION_MICROUSD:-0}
+  HUB_COMPUTE_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_RATE_MICROUSD_HOUR:-75000}
+  HUB_COMPUTE_MAX_JOB_MICROUSD: ${HUB_COMPUTE_MAX_JOB_MICROUSD:-1000000}
+  HUB_COMPUTE_MAX_WORKERS: ${HUB_COMPUTE_MAX_WORKERS:-1}
+  HUB_COMPUTE_MAX_PENDING: ${HUB_COMPUTE_MAX_PENDING:-20}
+  HUB_COMPUTE_MAX_VCPU: ${HUB_COMPUTE_MAX_VCPU:-8}
+  HUB_COMPUTE_MAX_MEMORY_MIB: ${HUB_COMPUTE_MAX_MEMORY_MIB:-32768}
+  HUB_COMPUTE_RUN_SECONDS: ${HUB_COMPUTE_RUN_SECONDS:-300}
+  HUB_COMPUTE_QUEUE_SECONDS: ${HUB_COMPUTE_QUEUE_SECONDS:-3600}
+  HUB_COMPUTE_MEDIUM_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_MEDIUM_RATE_MICROUSD_HOUR:-200000}
+  HUB_COMPUTE_LARGE_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_LARGE_RATE_MICROUSD_HOUR:-400000}
+  HUB_COMPUTE_XLARGE_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_XLARGE_RATE_MICROUSD_HOUR:-800000}
+
+x-schema-ready: &schema-ready
+  migrate:
+    condition: service_completed_successfully
+
+services:
+  postgres:
+    mem_limit: ${HUB_POSTGRES_MEMORY_LIMIT:-384m}
+    command:
+      - postgres
+      - -c
+      - max_connections=${HUB_POSTGRES_MAX_CONNECTIONS:-60}
+      - -c
+      - shared_buffers=${HUB_POSTGRES_SHARED_BUFFERS:-128MB}
+      - -c
+      - work_mem=${HUB_POSTGRES_WORK_MEM:-4MB}
+      - -c
+      - maintenance_work_mem=${HUB_POSTGRES_MAINTENANCE_WORK_MEM:-64MB}
+    shm_size: 256m
+
+  redis:
+    mem_limit: ${HUB_REDIS_MEMORY_LIMIT:-224m}
+    environment:
+      REDIS_MAXMEMORY: ${HUB_REDIS_MAXMEMORY:-160mb}
+
+  migrate:
+    mem_limit: ${HUB_MIGRATE_MEMORY_LIMIT:-384m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    entrypoint: []
+    command:
+      - bash
+      - -ec
+      - |
+        python -c 'from hub_private.tasks import verify_epoch_trades'
+        exec alembic upgrade head
+    env_file: .env
+    environment: *hub-runtime
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    mem_limit: ${HUB_API_MEMORY_LIMIT:-512m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    command: gunicorn api.depthsight_api:app --workers 1 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:8000
+    environment:
+      DECIBEL_GEOMI_MAINNET_API_KEY: ${DECIBEL_GEOMI_MAINNET_API_KEY:-}
+      <<: [*hub-runtime, *hub-compute-limits]
+      ORACLE_PRELOAD: "false"
+      HUB_RESEARCH_SIGNING_KEY: ${HUB_RESEARCH_SIGNING_KEY:-}
+      HUB_COMPUTE_PROVIDER: ${HUB_COMPUTE_PROVIDER:-aws}
+      HUB_ECS_PUBLIC_IP: ${HUB_ECS_PUBLIC_IP:-DISABLED}
+      CLOUD_HISTORY_PIPELINE_BUCKET: ${CLOUD_HISTORY_PIPELINE_BUCKET:-}
+      HUB_PIPELINE_ISOLATED: ${HUB_PIPELINE_ISOLATED:-false}
+      HUB_PIPELINE_ORIGIN: ${HUB_PIPELINE_ORIGIN:-}
+      HUB_PIPELINE_SIGNING_KEY: ${HUB_PIPELINE_SIGNING_KEY:-}
+      HUB_PIPELINE_PROFILE: ${HUB_PIPELINE_PROFILE:-baseline}
+      HUB_PIPELINE_CAPACITY: ${HUB_PIPELINE_CAPACITY:-ON_DEMAND}
+      HUB_PIPELINE_DISK_GIB: ${HUB_PIPELINE_DISK_GIB:-20}
+      HUB_PIPELINE_DISK_RATE_MICROUSD_GIB_HOUR: ${HUB_PIPELINE_DISK_RATE_MICROUSD_GIB_HOUR:-0}
+      HUB_PIPELINE_RUN_SECONDS: ${HUB_PIPELINE_RUN_SECONDS:-3600}
+      HUB_PIPELINE_SPOT_RATE_REGION: ${HUB_PIPELINE_SPOT_RATE_REGION:-}
+      HUB_PIPELINE_SPOT_RATE_VALID_UNTIL: ${HUB_PIPELINE_SPOT_RATE_VALID_UNTIL:-}
+      HUB_PIPELINE_SPOT_CPU_MICROUSD_HOUR: ${HUB_PIPELINE_SPOT_CPU_MICROUSD_HOUR:-}
+      HUB_PIPELINE_SPOT_MEMORY_MICROUSD_GIB_HOUR: ${HUB_PIPELINE_SPOT_MEMORY_MICROUSD_GIB_HOUR:-}
+    depends_on: *schema-ready
+
+  websocket:
+    mem_limit: ${HUB_WEBSOCKET_MEMORY_LIMIT:-224m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    command: gunicorn api.websocket_server:app --workers 1 --worker-class uvicorn.workers.UvicornWorker --bind 0.0.0.0:8765
+    environment:
+      DECIBEL_GEOMI_MAINNET_API_KEY: ${DECIBEL_GEOMI_MAINNET_API_KEY:-}
+      <<: [*hub-runtime, *hub-compute-limits]
+    depends_on: *schema-ready
+
+  mcp-memory:
+    mem_limit: ${HUB_MCP_MEMORY_LIMIT:-128m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    environment: *hub-runtime
+    depends_on: *schema-ready
+
+  celery_worker:
+    mem_limit: ${HUB_CELERY_WORKER_MEMORY_LIMIT:-352m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    command: celery -A tasks.celery_app worker --loglevel=info --pool=prefork -c 1 -Q hub-core --hostname=hub-core@%h
+    environment: *hub-runtime
+    depends_on: *schema-ready
+    stop_grace_period: 5m
+
+  celery_beat:
+    mem_limit: ${HUB_CELERY_BEAT_MEMORY_LIMIT:-224m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    environment: *hub-runtime
+    depends_on: *schema-ready
+
+  compute:
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    extends:
+      file: docker-compose.yml
+      service: celery_worker
+    container_name: depthsight_compute
+    command: celery -A tasks.celery_app worker --loglevel=info --pool=prefork -c 1 -Q hub-compute,celery --hostname=hub-compute@%h
+    profiles: [compute]
+    environment:
+      <<: *hub-runtime
+      GENETIC_CORES_PER_RUN: ${HUB_GENETIC_CORES_PER_RUN:-1}
+    depends_on: *schema-ready
+    shm_size: 256m
+    stop_grace_period: 5m
+    mem_limit: ${HUB_COMPUTE_MEMORY_LIMIT:-2g}
+
+  bot:
+    mem_limit: ${HUB_BOT_MEMORY_LIMIT:-416m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    profiles: [live]
+    volumes:
+      - /var/lib/depthsight-runtime:/app/trading-runtime
+    environment:
+      DECIBEL_GEOMI_MAINNET_API_KEY: ${DECIBEL_GEOMI_MAINNET_API_KEY:-}
+      <<: *hub-runtime
+      LAZY_TRADING_CONTROLLERS: ${LAZY_TRADING_CONTROLLERS:-false}
+      TRADING_CONTROLLER_IDLE_SECONDS: ${TRADING_CONTROLLER_IDLE_SECONDS:-900}
+      BOT_RUNNER_PROCESSES: "1"
+      HUB_TRADING_TELEMETRY: ${HUB_TRADING_TELEMETRY:-true}
+      HUB_TRADING_RUNTIME_LOCK: /app/trading-runtime/owner.lock
+      DECIBEL_GEOMI_TESTNET_API_KEY: ${DECIBEL_GEOMI_TESTNET_API_KEY:-}
+    depends_on: *schema-ready
+    shm_size: 256m
+    stop_grace_period: 2m
+
+  redis-market:
+    mem_limit: ${HUB_REDIS_MARKET_MEMORY_LIMIT:-128m}
+    profiles: [live]
+
+  compute-control:
+    image: depthsight-compute-control:${HUB_IMAGE_RELEASE:-local}
+    build:
+      context: .
+      dockerfile: Dockerfile.compute
+      target: dispatcher
+    profiles: [cloud-compute]
+    init: true
+    env_file:
+      - path: .ecs-credentials.env
+        required: false
+    environment:
+      <<: *hub-compute-limits
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-}
+      POSTGRES_USER: ${HUB_DISPATCHER_POSTGRES_USER:-}
+      POSTGRES_PASSWORD: ${HUB_DISPATCHER_POSTGRES_PASSWORD:-}
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "0"
+      HUB_COMPUTE_REQUIRE_JOB_ISOLATION: ${HUB_COMPUTE_REQUIRE_JOB_ISOLATION:-true}
+      HUB_BILLING_RATE_ACCOUNT: ${HUB_BILLING_RATE_ACCOUNT:-}
+      HUB_BILLING_RATE_REGION: ${HUB_BILLING_RATE_REGION:-}
+      AWS_REGION: ${AWS_REGION:-}
+      HUB_ECS_CLUSTER: ${HUB_ECS_CLUSTER:-}
+      HUB_ECS_TASK_DEFINITION: ${HUB_ECS_TASK_DEFINITION:-}
+      HUB_ECS_AI_TASK_DEFINITION: ${HUB_ECS_AI_TASK_DEFINITION:-}
+      HUB_ECS_RESEARCH_TASK_DEFINITION: ${HUB_ECS_RESEARCH_TASK_DEFINITION:-}
+      HUB_RESEARCH_ORIGIN: ${HUB_RESEARCH_ORIGIN:-}
+      HUB_RESEARCH_SIGNING_KEY: ${HUB_RESEARCH_SIGNING_KEY:-}
+      HUB_ISOLATED_RESEARCH_ACCEPTED: ${HUB_ISOLATED_RESEARCH_ACCEPTED:-}
+      HUB_ISOLATED_RESEARCH_PILOT_USER_ID: ${HUB_ISOLATED_RESEARCH_PILOT_USER_ID:-}
+      HUB_ISOLATED_RESEARCH_PILOT_WORKLOADS: ${HUB_ISOLATED_RESEARCH_PILOT_WORKLOADS:-}
+      HUB_ECS_PIPELINE_TASK_DEFINITION: ${HUB_ECS_PIPELINE_TASK_DEFINITION:-}
+      HUB_ECS_PIPELINE_SECURITY_GROUP: ${HUB_ECS_PIPELINE_SECURITY_GROUP:-}
+      HUB_PIPELINE_ORIGIN: ${HUB_PIPELINE_ORIGIN:-}
+      HUB_PIPELINE_SIGNING_KEY: ${HUB_PIPELINE_SIGNING_KEY:-}
+      HUB_PIPELINE_SPOT_RATE_REGION: ${HUB_PIPELINE_SPOT_RATE_REGION:-}
+      HUB_PIPELINE_SPOT_RATE_VALID_UNTIL: ${HUB_PIPELINE_SPOT_RATE_VALID_UNTIL:-}
+      HUB_PIPELINE_SPOT_CPU_MICROUSD_HOUR: ${HUB_PIPELINE_SPOT_CPU_MICROUSD_HOUR:-}
+      HUB_PIPELINE_SPOT_MEMORY_MICROUSD_GIB_HOUR: ${HUB_PIPELINE_SPOT_MEMORY_MICROUSD_GIB_HOUR:-}
+      HUB_COMPUTE_PIPELINE_ECONOMY_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_PIPELINE_ECONOMY_RATE_MICROUSD_HOUR:-210000}
+      HUB_COMPUTE_PIPELINE_STANDARD_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_PIPELINE_STANDARD_RATE_MICROUSD_HOUR:-310000}
+      HUB_COMPUTE_PIPELINE_EXPANDED_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_PIPELINE_EXPANDED_RATE_MICROUSD_HOUR:-360000}
+      HUB_COMPUTE_PIPELINE_MAXIMUM_RATE_MICROUSD_HOUR: ${HUB_COMPUTE_PIPELINE_MAXIMUM_RATE_MICROUSD_HOUR:-800000}
+      HUB_COMPUTE_PROVIDER: ${HUB_COMPUTE_PROVIDER:-aws}
+      HUB_ENTERPRISE_ORIGIN: ${HUB_ENTERPRISE_ORIGIN:-}
+      HUB_ENTERPRISE_DEPLOYMENT: ${HUB_ENTERPRISE_DEPLOYMENT:-}
+      HUB_ENTERPRISE_TOKEN: ${HUB_ENTERPRISE_TOKEN:-}
+      HUB_ECS_SUBNETS: ${HUB_ECS_SUBNETS:-}
+      HUB_ECS_SECURITY_GROUPS: ${HUB_ECS_SECURITY_GROUPS:-}
+      HUB_ECS_PUBLIC_IP: ${HUB_ECS_PUBLIC_IP:-DISABLED}
+      HUB_ECS_DEPLOYMENT_ID: ${HUB_ECS_DEPLOYMENT_ID:-}
+      CLOUD_HISTORY_VERSION: ${CLOUD_HISTORY_VERSION:-}
+    depends_on: *schema-ready
+    restart: unless-stopped
+    mem_limit: ${HUB_COMPUTE_CONTROL_MEMORY_LIMIT:-160m}
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  market_data:
+    mem_limit: ${HUB_MARKET_DATA_MEMORY_LIMIT:-512m}
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:-latest}
+    build: *hub-backend-build
+    profiles: [live]
+    environment:
+      DECIBEL_GEOMI_MAINNET_API_KEY: ${DECIBEL_GEOMI_MAINNET_API_KEY:-}
+      <<: *hub-runtime
+      DECIBEL_GEOMI_TESTNET_API_KEY: ${DECIBEL_GEOMI_TESTNET_API_KEY:-}
+    depends_on: *schema-ready
+
+  frontend:
+    mem_limit: ${HUB_FRONTEND_MEMORY_LIMIT:-48m}
+    image: depthsight-frontend:${HUB_IMAGE_RELEASE:-local}
+
+  pwa:
+    mem_limit: ${HUB_PWA_MEMORY_LIMIT:-48m}
+    image: depthsight-pwa:${HUB_IMAGE_RELEASE:-local}
+
+  caddy:
+    mem_limit: ${HUB_CADDY_MEMORY_LIMIT:-48m}

@@ -1,74 +1,46 @@
-// frontend/src/hooks/useFundingRates.ts
-// Client-side funding ticks (public exchange websockets, zero backend load).
-// Sockets live only while subscribed; closed on unmount / set change.
-import { useEffect, useMemo, useState } from "react";
-import {
-	subscribeFunding,
-	type FundingTick,
-} from "@/services/liveMarks/funding";
+// Open funding feeds only while their exchange/symbol pairs are displayed.
+import { useEffect, useState } from "react";
+import { subscribeFunding, type FundingTick } from "@/services/liveMarks/funding";
 
 export interface FundingRequest {
 	exchange?: string | null;
 	symbol: string;
 }
 
-export interface FundingState {
-	rate: number | null;
-	nextFundingMs: number | null;
-	intervalHours: number | null;
-	updatedTs: number;
-}
+type FundingState = Omit<FundingTick, "symbol" | "exchange">;
 
 export const fundingKey = (exchange: string, symbol: string) =>
-	`${exchange.toLowerCase()}|${symbol.toUpperCase()}`;
+	`${exchange.toLowerCase()}|${symbol.trim().toUpperCase()}`;
 
-export function useFundingRates(
-	requests: FundingRequest[],
-): Record<string, FundingState> {
-	const [states, setStates] = useState<Record<string, FundingState>>({});
-
-	const key = useMemo(
-		() =>
-			[...requests]
-				.map((r) => `${r.symbol}|${r.exchange ?? ""}`)
-				.sort()
-				.join(","),
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[JSON.stringify(requests)],
-	);
+export function useFundingRates(requests: FundingRequest[]): Record<string, FundingState> {
+	const [snapshot, setSnapshot] = useState<{ selection: string; states: Record<string, FundingState> }>({
+		selection: "",
+		states: {},
+	});
+	const selection = JSON.stringify([...new Set(requests.flatMap(({ exchange, symbol }) =>
+		exchange && symbol.trim() ? [fundingKey(exchange, symbol)] : [],
+	))].sort());
 
 	useEffect(() => {
-		setStates({});
-		const active = requests.filter((r) => r.exchange && r.symbol);
-		if (active.length === 0) return;
-
-		const onTick = (tick: FundingTick) => {
-			const k = fundingKey(tick.exchange, tick.symbol);
-			setStates((prev) => ({
-				...prev,
-				[k]: {
-					rate: tick.rate,
-					nextFundingMs: tick.nextFundingMs ?? null,
-					intervalHours: tick.intervalHours ?? null,
-					updatedTs: tick.ts,
-				},
-			}));
-		};
-
-		const handles = active.map((r) =>
-			subscribeFunding(String(r.exchange), r.symbol, onTick),
-		);
+		let active = true;
+		const handles = (JSON.parse(selection) as string[]).map((key) => {
+			const [exchange, symbol] = key.split("|");
+			return subscribeFunding(exchange, symbol, (tick) => {
+				if (!active || fundingKey(tick.exchange, tick.symbol) !== key) return;
+				setSnapshot((previous) => ({
+					selection,
+					states: {
+						...(previous.selection === selection ? previous.states : {}),
+						[key]: tick,
+					},
+				}));
+			});
+		});
 		return () => {
-			for (const h of handles) {
-				try {
-					h.close();
-				} catch {
-					/* noop */
-				}
-			}
+			active = false;
+			handles.forEach((handle) => handle.close());
 		};
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [key]);
+	}, [selection]);
 
-	return states;
+	return snapshot.selection === selection ? snapshot.states : {};
 }

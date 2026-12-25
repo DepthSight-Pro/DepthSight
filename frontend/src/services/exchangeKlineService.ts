@@ -12,7 +12,15 @@ export type KlineExchangeSource =
 	| "okx"
 	| "bitget"
 	| "weex"
-	| "hyperliquid";
+	| "hyperliquid"
+	| "risex"
+	| "risex_testnet"
+	| "risex_spot"
+	| "risex_spot_testnet"
+	| "decibel"
+	| "decibel_testnet"
+	| "decibel_spot"
+	| "decibel_spot_testnet";
 
 /**
  * Normalizes position/apiKey exchange names ("bybit", "okx_futures", "WEEX_USDTM"...)
@@ -25,6 +33,10 @@ export function normalizeKlineExchange(
 	const base = raw
 		.replace(/_testnet$/, "")
 		.replace(/_(futures|usdtm|usdm|linear|swap|spot)$/, "");
+	if (base === "risex" || base === "decibel") {
+		const spot = raw.replace(/_testnet$/, "").endsWith("_spot");
+		return (base + (spot ? "_spot" : "") + (raw.endsWith("_testnet") ? "_testnet" : "")) as KlineExchangeSource;
+	}
 	if (
 		base === "bybit" ||
 		base === "okx" ||
@@ -69,8 +81,9 @@ export async function fetchExchangeKlines(
 		endTime,
 		limit = 500,
 	} = params;
-	const cleanSymbol = symbol.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 	const source = normalizeKlineExchange(exchange);
+	const native = source.startsWith("risex") || source.startsWith("decibel");
+	const cleanSymbol = native ? symbol.trim().toUpperCase() : symbol.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
 
 	const query = new URLSearchParams({
 		symbol: cleanSymbol,
@@ -117,6 +130,9 @@ export async function fetchExchangeKlinesWithFallback(
 		if (klines.length > 0) return { klines, source: primary };
 	} catch (error) {
 		console.warn(`Failed to load ${primary} klines:`, error);
+	}
+	if (primary.startsWith("risex") || primary.startsWith("decibel")) {
+		return { klines: [], source: primary };
 	}
 	if (primary !== "binance") {
 		try {

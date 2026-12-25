@@ -45,6 +45,10 @@ _EXCHANGE_ALIASES = {
     "hl_futures": "hyperliquid",
     "hl_swap": "hyperliquid",
     "hl_spot": "hyperliquid_spot",
+    "risex_futures": "risex",
+    "risex_swap": "risex",
+    "decibel_futures": "decibel",
+    "decibel_swap": "decibel",
 }
 
 
@@ -79,5 +83,9 @@ def is_binance_exchange(exchange: str | None) -> bool:
 
 
 def exchange_settings_key(exchange: str | None) -> str:
-    # We want to use the base exchange for settings/config lookups
-    return normalize_exchange_id(exchange).replace("_testnet", "")
+    # Keep native owner, signer and builder fee configuration independent on
+    # the two chains. Preserve the historical CEX keys.
+    normalized = normalize_exchange_id(exchange)
+    if normalized.removesuffix("_testnet") in {"risex", "decibel"}:
+        return normalized
+    return normalized.replace("_testnet", "")

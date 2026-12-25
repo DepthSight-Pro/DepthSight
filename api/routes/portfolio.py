@@ -1,6 +1,6 @@
 import logging
 import os
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 import redis.asyncio as redis
 import redis.exceptions as redis_exceptions
@@ -8,7 +8,7 @@ import redis.exceptions as redis_exceptions
 import json
 import asyncio
 import aiohttp
-from typing import List, Tuple, Optional, Literal
+from typing import Annotated, List, Tuple, Optional, Literal
 from datetime import datetime, timezone, timedelta, date
 from sqlalchemy import select, func
 
@@ -545,13 +545,14 @@ async def reset_risk_counters(
     response_model=schemas.ApiResponse,
     dependencies=[
         Depends(require_permission("run_portfolio_backtest")),
-        Depends(check_concurrent_task_limit("run_portfolio_backtest")),
     ],
 )
 async def run_portfolio_backtest_endpoint(
     request: schemas.PortfolioBacktestRunRequest,
     current_user: models.User = Depends(get_current_user),
     redis_client: redis.Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
+    idempotency_key: Annotated[str | None, Header()] = None,
 ):
     from ..depthsight_api import (
         _check_symbol_permissions,
@@ -575,6 +576,22 @@ async def run_portfolio_backtest_endpoint(
     limits = user_plan.get("limits", {})
 
     priority = limits.get("celery_task_priority", 9)
+    from api.cloud_routes import queue_cloud_workload
+
+    cloud_id = await queue_cloud_workload(
+        db,
+        current_user,
+        redis_client,
+        "run_portfolio_backtest_task",
+        request.model_dump(mode="json", exclude_none=True),
+        priority,
+        idempotency_key=idempotency_key,
+    )
+    if cloud_id:
+        return {"data": {"task_id": cloud_id, "status": "pending"}}
+    await check_concurrent_task_limit("run_portfolio_backtest")(
+        current_user, redis_client, db
+    )
 
     try:
         celery_task = celery_app.send_task(
@@ -1036,7 +1053,9 @@ async def create_shareable_trade_link(
         if origin and not ("localhost" in origin or "127.0.0.1" in origin):
             frontend_url = origin.rstrip("/")
         else:
-            host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+            host = request.headers.get("x-forwarded-host") or request.headers.get(
+                "host"
+            )
             proto = (
                 request.headers.get("x-forwarded-proto", "https").split(",")[0].strip()
             )

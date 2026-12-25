@@ -70,7 +70,10 @@ async def test_full_genetic_search_workflow(
     mock_df.index.name = "open_time"
 
     with (
-        patch("tasks.GeneticStrategyFinder", return_value=mock_genetic_run),
+        patch(
+            "bot_module.genetic_strategy_finder.GeneticStrategyFinder",
+            return_value=mock_genetic_run,
+        ),
         patch("tasks.download_klines", new_callable=AsyncMock) as mock_dl,
     ):
         mock_dl.return_value = mock_df  # download_klines should return a DataFrame

@@ -233,6 +233,9 @@ class ApiKeyCreate(ApiKeyBase):
     api_secret: str
     api_password: Optional[str] = None
     builder_fee_rate: Optional[str] = None
+    native_builder_fee_units: Optional[int] = Field(
+        default=None, strict=True, ge=0, le=65535
+    )
 
     model_config = ConfigDict(
         alias_generator=to_snake,
@@ -1007,7 +1010,9 @@ class SharedBacktestData(BaseModel):
 class TradeShareCreate(BaseModel):
     """Schema for creating a public trade link request."""
 
-    pnl_display_mode: str = Field(default="PERCENT", alias="pnlDisplayMode")  # "PERCENT", "USD", "BOTH"
+    pnl_display_mode: str = Field(
+        default="PERCENT", alias="pnlDisplayMode"
+    )  # "PERCENT", "USD", "BOTH"
     is_strategy_name_public: bool = Field(default=True, alias="isStrategyNamePublic")
     is_quantity_public: bool = Field(default=False, alias="isQuantityPublic")
     is_prices_public: bool = Field(default=True, alias="isPricesPublic")
@@ -1101,6 +1106,7 @@ class OptimizationProgressInfo(BaseModel):
 class TaskStatusResponse(BaseModel):
     task_id: str
     status: str
+    result_url: Optional[str] = None
     submitted_at: datetime
     request_params: Optional[Dict[str, Any]] = None
     progress_info: Optional[
@@ -1499,7 +1505,7 @@ class PortfolioBacktestKPIs(
     win_rate_pct: float
     num_wins: int
     num_losses: int
-    profit_factor: float
+    profit_factor: float | None
     average_trade_pnl: float
     average_winning_trade_pnl: float
     average_losing_trade_pnl: float  # Usually positive value for avg loss
@@ -1513,6 +1519,12 @@ class PortfolioBacktestKPIs(
     total_slippage_usd: float
     avg_slippage_per_active_trade_usd: float
     avg_total_slippage_pct: float
+
+    @field_validator("profit_factor", mode="after")
+    @classmethod
+    def normalize_infinite_profit_factor(cls, value):
+        # A winning portfolio without losses has no finite ratio in JSON.
+        return None if value == float("inf") else value
 
 
 class PortfolioBacktestSliceDetail(BaseModel):  # Renamed to avoid conflict
@@ -3131,10 +3143,14 @@ class TelemetryBlockConfig(BaseModel):
 
 
 class TelemetryMarketContext(BaseModel):
+    schema_version: Optional[int] = None
+    mode: Optional[str] = None
     session: Optional[str] = None
     natr: Optional[float] = None
     adx: Optional[float] = None
     volume_ratio: Optional[float] = None
+    execution: Optional[Dict[str, Any]] = None
+    hedge: Optional[Dict[str, Any]] = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -3908,4 +3924,3 @@ class PromoLeaderboardResponse(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
-

@@ -1,0 +1,22 @@
+# Fenced trading worker. PostgreSQL and Redis are addressed through the peered VPC.
+services:
+  bot:
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:?Select a private canary release}
+    command: python bot_runner.py
+    entrypoint: []
+    env_file: .trading-worker.env
+    volumes:
+      - /var/lib/depthsight-runtime:/app/trading-runtime
+    environment:
+      ACTIVE_TRADING_ENVIRONMENT: ${HUB_EC2_TRADING_ENVIRONMENT:-testnet}
+      HUB_TRADING_OWNERSHIP: ${HUB_EC2_TRADING_OWNERSHIP:-binance-testnet}
+      HUB_TRADING_WORKER: ${HUB_TRADING_WORKER:?Set the instance identity}
+      HUB_TRADING_RUNTIME_LOCK: /app/trading-runtime/owner.lock
+      HUB_TRADING_TELEMETRY: "true"
+      MARKET_DATA_FANOUT_MODE: direct
+      BOT_RUNNER_PROCESSES: "1"
+      REDIS_USERNAME: bot
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 2m

@@ -14,6 +14,7 @@ import { CompareView } from "./CompareView";
 import { InspectorMatrix } from "./InspectorMatrix";
 import { SimulationDashboard } from "./SimulationDashboard";
 import { SimulationSidebar } from "./SimulationSidebar";
+import { readSimulationResult } from "./simulationTask";
 import { useSimulationStore } from "./simulationStore";
 import type { InspectorCell } from "./types";
 
@@ -110,7 +111,7 @@ export const SimulationTab: React.FC = () => {
 			fallbackAssets: string[] = [],
 			fallbackVariants: string[] = [],
 		) => {
-			if (!taskId || activeStreamRef.current === taskId) return;
+			if (!token || !taskId || activeStreamRef.current === taskId) return;
 			activeStreamRef.current = taskId;
 			const store = useSimulationStore.getState();
 			store.setLoading(true);
@@ -119,6 +120,7 @@ export const SimulationTab: React.FC = () => {
 			try {
 				const response = await fetch(
 					`${API_BASE}/api/simulation/inspector/celery/stream/${taskId}`,
+					{ headers: { Authorization: `Bearer ${token}` } },
 				);
 
 				if (!response.ok) {
@@ -217,18 +219,19 @@ export const SimulationTab: React.FC = () => {
 				store.setLoading(false);
 			}
 		},
-		[toast, t],
+		[toast, t, token],
 	);
 
 	useEffect(() => {
 		const activeTask = readActiveInspectorTask();
-		if (!activeTask?.taskId) return;
+		if (!token || !activeTask?.taskId) return;
 
 		let cancelled = false;
 		const recoverInspectorTask = async () => {
 			try {
 				const response = await fetch(
 					`${API_BASE}/api/simulation/inspector/status/${activeTask.taskId}`,
+					{ headers: { Authorization: `Bearer ${token}` } },
 				);
 				if (!response.ok) return;
 				const status = await response.json();
@@ -260,7 +263,7 @@ export const SimulationTab: React.FC = () => {
 		return () => {
 			cancelled = true;
 		};
-	}, [attachInspectorTask]);
+	}, [attachInspectorTask, token]);
 
 	const handleRunInspector = useCallback(async () => {
 		if (!strategyJson || selectedAssets.length === 0) return;
@@ -414,7 +417,7 @@ export const SimulationTab: React.FC = () => {
 				throw new Error(await readResponseError(response));
 			}
 
-			const result = await response.json();
+			const result = await readSimulationResult(response, API_BASE, token);
 			store.setSimulationResult(result);
 			store.setView("portfolio");
 

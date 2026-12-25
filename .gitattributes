@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# These scripts execute in Linux, including when the build context comes from Windows.
+*.sh text eol=lf

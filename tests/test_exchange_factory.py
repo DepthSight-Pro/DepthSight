@@ -266,8 +266,13 @@ def test_factory_returns_ccxt_for_hyperliquid(monkeypatch=None):
     assert executor.market_type == "futures_usdtm"
     assert executor.supports_positions is True
     assert executor.sandbox is False
-    assert executor._exchange.walletAddress == "0x1234567890abcdef1234567890abcdef12345678"
-    assert executor._exchange.privateKey == "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    assert (
+        executor._exchange.walletAddress == "0x1234567890abcdef1234567890abcdef12345678"
+    )
+    assert (
+        executor._exchange.privateKey
+        == "0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+    )
 
 
 def test_factory_returns_ccxt_for_hyperliquid_testnet():
@@ -284,6 +289,9 @@ def test_factory_returns_ccxt_for_hyperliquid_testnet():
     assert isinstance(executor, CcxtExecutor)
     assert executor.exchange_id == "hyperliquid"
     assert executor.sandbox is True
-    assert executor._exchange.urls["test"]["public"] == "https://api.hyperliquid-testnet.xyz"
+    assert (
+        executor._exchange.urls["test"]["public"]
+        == "https://api.hyperliquid-testnet.xyz"
+    )
     assert executor._normalize_symbol("BTCUSDT") == "BTC/USDC:USDC"
     assert executor._normalize_symbol("BTC/USDC") == "BTC/USDC:USDC"

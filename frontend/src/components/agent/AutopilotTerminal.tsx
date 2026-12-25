@@ -1,5 +1,7 @@
 import type React from "react";
 import { useEffect, useRef, useState, useCallback } from "react";
+import { useTranslation } from "react-i18next";
+import { apiClient } from "@/lib/apiClient";
 import type { StrategyConfig } from "@/types/api";
 import {
   Play,
@@ -185,6 +187,9 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
   }, [maxIterations]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const requestStopRef = useRef<(() => void) | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const { t } = useTranslation("research");
   const terminalContainerRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -322,6 +327,36 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
       `${WS_URL}?token=${encodeURIComponent(accessToken)}`,
     );
     wsRef.current = ws;
+    let taskId: string | undefined;
+    let receivedStatus = false;
+    let stopRequested = false;
+    let cancelSent = false;
+
+    const requestStop = async () => {
+      if (wsRef.current !== ws || cancelSent) return;
+      stopRequested = true;
+      setStopping(true);
+      if (ws.readyState === WebSocket.CONNECTING || (receivedStatus && !taskId)) {
+        stopAutopilot("stopped");
+        return;
+      }
+      // Admission can still be in progress when Stop is clicked.
+      if (!taskId) return;
+
+      cancelSent = true;
+      try {
+        await apiClient(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
+          method: "POST",
+        });
+      } catch {
+        if (wsRef.current !== ws) return;
+        cancelSent = false;
+        stopRequested = false;
+        setStopping(false);
+        addLog(t("autopilot.stopFailed"), "error");
+      }
+    };
+    requestStopRef.current = requestStop;
 
     ws.onopen = () => {
       addLog("Link established. Triggering agent loop...", "success");
@@ -341,6 +376,8 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
       try {
         const data = JSON.parse(event.data);
         if (data.event === "autopilot_status") {
+          receivedStatus = true;
+          if (typeof data.task_id === "string") taskId = data.task_id;
           const {
             status,
             message,
@@ -397,16 +434,17 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
             addLog(message, "success");
             setFinalStrategy(strategy_json);
             setFinalKpis(kpis);
-            stopAutopilot(false);
+            stopAutopilot();
           } else if (status === "partial_success") {
             addLog(message, "warn");
             setFinalStrategy(strategy_json);
             setFinalKpis(kpis);
-            stopAutopilot(false);
+            stopAutopilot();
           } else if (status === "error") {
             addLog(`Error: ${message}`, "error");
-            stopAutopilot(true);
+            stopAutopilot("error");
           }
+          if (stopRequested) void requestStop();
         }
       } catch (e) {
         console.error("Failed to parse websocket message", e);
@@ -415,25 +453,33 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
 
     ws.onerror = () => {
       addLog("Connection link error.", "error");
-      stopAutopilot(true);
+      stopAutopilot("error");
     };
 
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      requestStopRef.current = null;
+      setStopping(false);
       addLog("Connection closed.", "info");
       setIsRunning(false);
       setIsAutopilotRunning(false);
     };
   };
 
-  const stopAutopilot = (hasError = false) => {
-    if (wsRef.current) {
-      wsRef.current.close();
-    }
+  const stopAutopilot = (outcome: "completed" | "stopped" | "error" = "completed") => {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    requestStopRef.current = null;
+    ws?.close();
+    setStopping(false);
     setIsRunning(false);
     setIsAutopilotRunning(false);
     setCurrentStatus("idle");
-    if (hasError) {
+    if (outcome === "error") {
       addLog("Autopilot run aborted due to error.", "error");
+    } else if (outcome === "stopped") {
+      addLog(t("autopilot.stopped"), "info");
     } else {
       addLog("Autopilot run completed.", "success");
     }
@@ -858,11 +904,13 @@ export const AutopilotTerminal: React.FC<AutopilotTerminalProps> = ({
             <div className="flex items-center gap-2 pointer-events-auto">
               {isRunning ? (
                 <button
-                  onClick={() => stopAutopilot(false)}
+                  onClick={() => requestStopRef.current?.()}
+                  disabled={stopping}
                   className="bg-destructive hover:bg-destructive/90 text-white rounded-xl px-4 py-1.5 flex items-center gap-1.5 text-xs font-semibold shadow-md transition"
                   type="button"
                 >
-                  <Square className="w-3.5 h-3.5 fill-white" /> Stop
+                  <Square className="w-3.5 h-3.5 fill-white" />
+                  {t(stopping ? "autopilot.stopping" : "autopilot.stop")}
                 </button>
               ) : (
                 <button

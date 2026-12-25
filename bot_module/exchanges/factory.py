@@ -80,6 +80,52 @@ def create_exchange_executor(
     # Strip testnet suffix for mapping and CCXT
     clean_exchange_id = exchange_id.replace("_testnet", "")
 
+    if clean_exchange_id in {"risex", "decibel"}:
+        # Network-tagged native credentials never inherit the global CEX
+        # testnet switch. Public reads are independent of wallet setup.
+        from .native.catalog import NativeVenueError
+        from .native.public import NativePublicMarket
+
+        if resolved_market_type not in {"futures_usdtm", "futures_usdc", "perp"}:
+            raise NativeVenueError(
+                "This native integration supports USDC perpetuals only"
+            )
+        sandbox = kwargs.pop("sandbox", kwargs.pop("is_testnet", None))
+        public = NativePublicMarket(exchange_id, sandbox=sandbox, session=session)
+        if not api_key and not api_secret:
+            return public
+
+        # Native credentials must be attached by the authenticated wallet
+        # onboarding + ownership pipeline; do not interpret a legacy pair
+        # of key strings as a trust proof or as permission to submit an order.
+        binding = kwargs.pop("native_verified_binding", None)
+        if not binding:
+            raise NativeVenueError(
+                "Native wallet binding required; generic API keys do not authorize writes"
+            )
+
+        from .native.accounts import NativeAccounts
+        from .native.adapter import NativePerpAdapter, VerifiedNativeBinding
+
+        if not isinstance(binding, VerifiedNativeBinding):
+            raise NativeVenueError("Malformed internal native wallet binding")
+        accounts = NativeAccounts(
+            public, account=api_key, owner_wallet=binding.owner_wallet
+        )
+        if (
+            binding.network != public.network
+            or binding.account != accounts.account
+            or not binding.owner_verified
+        ):
+            raise NativeVenueError(
+                "Native wallet binding does not match this account and network"
+            )
+        return NativePerpAdapter(
+            accounts,
+            place_protected=binding.place_protected,
+            cancel_protected=binding.cancel_protected,
+        )
+
     # Detect testnet from explicit kwargs, suffix, or legacy global config
     from bot_module import config
 

@@ -8,25 +8,22 @@ import uuid
 import nest_asyncio
 import json
 import logging
-import math
 from time import time
-import numpy as np
 from pathlib import Path
-from datetime import datetime, timezone, date
-from typing import Dict, Optional, Callable, Any, List, Tuple
+from datetime import datetime, timezone
+from typing import Dict, Optional, Callable, Any, List
 import redis.asyncio as aredis
 import redis
 import ast
 from collections import defaultdict
+from functools import partial
 
 # --- 1. Setup path for Celery Worker ---
 # This is critical so that a worker started from the command line
 # can find all the modules of your project.
 # Determine the root folder of the project (where the 'api' and 'bot_module' folders are located)
 # and add it to the Python path.
-PROJECT_ROOT = Path(
-    __file__
-).parent.parent  # Go up one level if tasks.py is inside api/
+PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -36,7 +33,13 @@ from bot_module.logger_setup import setup_global_logging
 setup_global_logging("celery_worker.log")
 logger = logging.getLogger(__name__)
 
-STATS_EXCLUDED_EXIT_REASONS = {"END_OF_DATA"}
+from bot_module.backtest_execution import (
+    _ensure_utc_datetime,
+    _normalize_vector_results as _normalize_vector_results,
+    _normalize_vector_trade_records as _normalize_vector_trade_records,
+    calculate_backtest,
+    convert_datetimes_to_iso,
+)
 
 # --- 2. Main imports from the project ---
 # Now that the path is set up, imports should work without problems.
@@ -44,18 +47,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.future import select
 from datetime import timedelta
 from bot_module import config
-from bot_module.trainer import Trainer
-from bot_module.depthsight_backtester import DepthSightBacktester
-from bot_module.portfolio_backtester import PortfolioBacktester
 from bot_module.data_loader import download_klines
-from bot_module.genetic_strategy_finder import (
-    GeneticStrategyFinder,
-    resample_to_timeframes,
-)
-from bot_module.fast_vector_backtester import FastVectorBacktester
-from bot_module.train_offline_model import run_river_training_from_config
-from bot_module.train_sklearn_batch import run_sklearn_training_from_config
-from bot_module.dataset_generator import DatasetGenerator
 from api.database import (
     get_isolated_worker_session,
     AsyncSession,
@@ -69,6 +61,7 @@ from api.genome_analyzer import GenomeAnalyzer
 from api.live_runtime import build_deactivate_api_key_command, get_active_api_key_ids
 from api.push_sender import send_push_notification  # New import
 from bot_module.runtime_dependencies import configure_runtime_dependencies
+from infra.compute_context import cloud_task_id
 
 configure_runtime_dependencies(
     crud_module=crud,
@@ -100,6 +93,19 @@ if os.getenv("IS_CENTRAL_HUB", "false").lower() == "true":
 def _simulation_inspector_update_state(
     task_id: str, state_payload: Dict[str, Any]
 ) -> None:
+    from infra.research_context import job_context
+
+    if job := job_context.get():
+        job.progress(
+            {
+                "inspector_state": {
+                    key: value
+                    for key, value in state_payload.items()
+                    if key != "events"
+                }
+            }
+        )
+        return
     if redis_client_for_tasks is None:
         return
     try:
@@ -118,6 +124,11 @@ def _simulation_inspector_update_state(
 def _simulation_inspector_append_event(
     task_id: str, event_payload: Dict[str, Any]
 ) -> None:
+    from infra.research_context import job_context
+
+    if job := job_context.get():
+        job.progress({"inspector_event": event_payload})
+        return
     if redis_client_for_tasks is None:
         return
     try:
@@ -206,6 +217,59 @@ def _simulation_inspector_format_result(
     }
 
 
+@celery_app.task(bind=True, name="tasks.run_autopilot")
+def run_cloud_autopilot_task(self, params, user_id):
+    from api.agent_autopilot import run_autopilot_loop
+    from api.ai_workflows import load_worker_settings
+    from api.cloud_autopilot import AutopilotEvents
+    from api.database import AsyncSessionLocal
+    from api.redis_client import get_redis_client
+
+    async def execute():
+        async with AsyncSessionLocal() as db:
+            await load_worker_settings(db)
+        client = await get_redis_client()
+        try:
+            events = AutopilotEvents(client, self.request.id)
+            await run_autopilot_loop(events, user_id, **params)
+            if not events.result:
+                raise RuntimeError("Autopilot did not find a completed strategy.")
+            return events.result
+        finally:
+            await client.aclose()
+
+    return run_async_from_sync(execute())
+
+
+@celery_app.task(name="tasks.run_simulation")
+def run_cloud_simulation_task(params, user_id):
+    from fastapi.encoders import jsonable_encoder
+    from api import simulation_router as simulation
+
+    operations = {
+        "backtest": (simulation.BacktestRequest, simulation.run_backtest),
+        "inspector": (simulation.InspectorRequest, simulation.run_inspector),
+        "portfolio": (
+            simulation.PortfolioSimulationRequest,
+            simulation.run_portfolio_simulation,
+        ),
+        "portfolio-full": (
+            simulation.PortfolioFullRequest,
+            simulation.run_portfolio_full,
+        ),
+        "asset-detail": (simulation.AssetDetailRequest, simulation.get_asset_detail),
+    }
+    model, runner = operations[params["operation"]]
+    return jsonable_encoder(
+        run_async_from_sync(
+            runner(
+                request=model.model_validate(params["request"]),
+                **params.get("arguments", {}),
+            )
+        )
+    )
+
+
 @celery_app.task(bind=True, name="run_simulation_inspector_task")
 def run_simulation_inspector_task(self, request_dict: Dict[str, Any]):
     task_id = self.request.id
@@ -264,13 +328,17 @@ def run_simulation_inspector_task(self, request_dict: Dict[str, Any]):
 
         for asset_idx, asset in enumerate(assets):
             try:
-                parquet_path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
-                if not parquet_path.exists():
-                    raise FileNotFoundError(
-                        f"No parquet file for {asset}: {parquet_path}"
-                    )
+                if cloud_task_id.get():
+                    from bot_module.cloud_history import read_inspector_history
 
-                klines = load_asset_data(parquet_path, include_tape=False)
+                    klines = read_inspector_history(asset, start_date, end_date)
+                else:
+                    parquet_path = DATA_STORAGE_PATH / asset / "kline_1m.parquet"
+                    if not parquet_path.exists():
+                        raise FileNotFoundError(
+                            f"No parquet file for {asset}: {parquet_path}"
+                        )
+                    klines = load_asset_data(parquet_path, include_tape=False)
                 if klines is None or klines.empty:
                     raise ValueError(f"No data for {asset}")
                 backtest_data = build_simulation_mtf_data(klines)
@@ -445,325 +513,6 @@ def run_async_from_sync(coro):
         asyncio.set_event_loop(None)
 
 
-def convert_datetimes_to_iso(obj):
-    """
-    Recursively traverses an object (dict, list) and converts all
-    instances of datetime.datetime and datetime.date into ISO format strings.
-    """
-    if isinstance(obj, dict):
-        return {k: convert_datetimes_to_iso(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [convert_datetimes_to_iso(elem) for elem in obj]
-    # Special handling for equity_point tuple (datetime, number)
-    elif isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], datetime):
-        return (obj[0].isoformat(), obj[1])
-    elif isinstance(obj, (datetime, date)):
-        return obj.isoformat()
-    elif isinstance(obj, np.generic):
-        return convert_datetimes_to_iso(obj.item())
-    elif isinstance(obj, float) and not math.isfinite(obj):
-        return None
-    else:
-        return obj
-
-
-def _ensure_utc_datetime(value: Any) -> datetime:
-    if hasattr(value, "to_pydatetime"):
-        value = value.to_pydatetime()
-
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-    if not isinstance(value, datetime):
-        raise ValueError(f"Unsupported datetime value: {value!r}")
-
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-
-    return value.astimezone(timezone.utc)
-
-
-def _normalize_exit_reason(value: Any) -> str:
-    return str(value or "").upper()
-
-
-def _trade_is_included_in_stats(trade: Dict[str, Any]) -> bool:
-    return (
-        _normalize_exit_reason(trade.get("exit_reason"))
-        not in STATS_EXCLUDED_EXIT_REASONS
-    )
-
-
-def _split_trades_for_stats(
-    trades: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    included: List[Dict[str, Any]] = []
-    excluded: List[Dict[str, Any]] = []
-
-    for trade in trades:
-        if _trade_is_included_in_stats(trade):
-            included.append(trade)
-        else:
-            excluded.append(trade)
-
-    return included, excluded
-
-
-def _normalize_vector_trade_records(
-    raw_trades: List[Dict[str, Any]],
-    run_id: str,
-    initial_balance: float,
-    commission_pct: float,
-) -> Tuple[List[Dict[str, Any]], float]:
-    normalized_trades: List[Dict[str, Any]] = []
-    total_commission = 0.0
-
-    for idx, trade in enumerate(raw_trades):
-        if "entry_time" not in trade or "exit_time" not in trade:
-            continue
-
-        entry_dt = _ensure_utc_datetime(trade["entry_time"])
-        exit_dt = _ensure_utc_datetime(trade["exit_time"])
-        entry_price = float(
-            trade.get("avg_entry_price", trade.get("entry_price", 0.0)) or 0.0
-        )
-        exit_price = float(trade.get("exit_price", entry_price) or entry_price)
-        quantity = float(
-            trade.get("filled_quantity", trade.get("quantity", 0.0)) or 0.0
-        )
-        trade_balance = float(
-            trade.get("current_balance", initial_balance) or initial_balance
-        )
-        commission = float(
-            trade.get(
-                "commission_usd",
-                trade_balance * commission_pct * max(quantity, 0.0) * 2,
-            )
-        )
-        pnl = float(trade.get("pnl_usd", 0.0) or 0.0)
-
-        direction_raw = trade.get("direction", "LONG")
-        direction = (
-            direction_raw.name
-            if hasattr(direction_raw, "name")
-            else str(direction_raw).upper()
-        )
-
-        raw_executions = (
-            trade.get("executions") if isinstance(trade.get("executions"), list) else []
-        )
-        normalized_executions: List[Dict[str, Any]] = []
-        for execution in raw_executions:
-            if not isinstance(execution, dict):
-                continue
-            try:
-                normalized_executions.append(
-                    {
-                        "timestamp": _ensure_utc_datetime(execution.get("timestamp")),
-                        "price": float(execution.get("price")),
-                        "quantity": float(execution.get("quantity", quantity) or 0.0),
-                        "type": str(execution.get("type", "")).upper(),
-                    }
-                )
-            except (TypeError, ValueError):
-                continue
-
-        if not normalized_executions:
-            normalized_executions = [
-                {
-                    "timestamp": entry_dt,
-                    "price": entry_price,
-                    "quantity": quantity,
-                    "type": "ENTRY",
-                },
-                {
-                    "timestamp": exit_dt,
-                    "price": exit_price,
-                    "quantity": quantity,
-                    "type": "EXIT",
-                },
-            ]
-
-        normalized_executions.sort(
-            key=lambda item: (item["timestamp"], 0 if item["type"] == "ENTRY" else 1)
-        )
-
-        raw_trace = trade.get("decision_trace_json") or trade.get("decision_trace")
-        decision_trace_json = (
-            convert_datetimes_to_iso(raw_trace) if isinstance(raw_trace, dict) else None
-        )
-
-        normalized_trades.append(
-            {
-                "client_order_id": f"vector-{run_id}-{idx}",
-                "timestamp_entry": entry_dt,
-                "timestamp_exit": exit_dt,
-                "entry_price": entry_price,
-                "exit_price": exit_price,
-                "quantity": quantity,
-                "pnl": pnl,
-                "commission": commission,
-                "direction": direction,
-                "exit_reason": str(trade.get("exit_reason", "UNKNOWN")),
-                "decision_trace_json": decision_trace_json,
-                "executions": normalized_executions,
-            }
-        )
-        total_commission += commission
-
-    return normalized_trades, total_commission
-
-
-def _normalize_vector_results(
-    raw_results: Dict[str, Any],
-    normalized_trades: List[Dict[str, Any]],
-    total_commission: float,
-    initial_balance: float,
-) -> Dict[str, Any]:
-    def _safe_float(
-        value: Any,
-        default: float = 0.0,
-        *,
-        pos_inf: Optional[float] = None,
-        neg_inf: Optional[float] = None,
-    ) -> float:
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError):
-            return float(default)
-
-        if math.isnan(numeric):
-            return float(default)
-        if math.isinf(numeric):
-            if numeric > 0 and pos_inf is not None:
-                return float(pos_inf)
-            if numeric < 0 and neg_inf is not None:
-                return float(neg_inf)
-            return float(default)
-        return numeric
-
-    stat_trades, excluded_trades = _split_trades_for_stats(normalized_trades)
-    total_pnl = float(sum(trade["pnl"] for trade in stat_trades))
-    wins = sum(1 for trade in stat_trades if trade["pnl"] > 0)
-    losses = len(stat_trades) - wins
-    gross_profit = sum(trade["pnl"] for trade in stat_trades if trade["pnl"] > 0)
-    gross_loss = abs(sum(trade["pnl"] for trade in stat_trades if trade["pnl"] < 0))
-    profit_factor = (
-        gross_profit / gross_loss
-        if gross_loss > 1e-9
-        else (99999.0 if gross_profit > 1e-9 else 0.0)
-    )
-    win_rate = (wins / len(stat_trades) * 100.0) if stat_trades else 0.0
-    avg_trade_pnl = (total_pnl / len(stat_trades)) if stat_trades else 0.0
-
-    raw_curve = raw_results.get("equity_curve", [])
-    if raw_curve and isinstance(raw_curve[0], (list, tuple)) and len(raw_curve[0]) >= 1:
-        equity_start_ts = _ensure_utc_datetime(raw_curve[0][0])
-    elif stat_trades:
-        equity_start_ts = stat_trades[0]["timestamp_entry"]
-    elif normalized_trades:
-        equity_start_ts = normalized_trades[0]["timestamp_entry"]
-    else:
-        equity_start_ts = datetime.now(timezone.utc)
-
-    normalized_equity_curve = [
-        (int(equity_start_ts.timestamp() * 1000), float(initial_balance))
-    ]
-    running_balance = float(initial_balance)
-    for trade in stat_trades:
-        running_balance += float(trade.get("pnl", 0.0) or 0.0)
-        normalized_equity_curve.append(
-            (
-                int(trade["timestamp_exit"].timestamp() * 1000),
-                float(running_balance),
-            )
-        )
-
-    equity_values = [point[1] for point in normalized_equity_curve]
-    peak_equity = equity_values[0] if equity_values else float(initial_balance)
-    max_drawdown = 0.0
-    for balance in equity_values:
-        peak_equity = max(peak_equity, balance)
-        if peak_equity > 1e-9:
-            max_drawdown = max(
-                max_drawdown, (peak_equity - balance) / peak_equity * 100.0
-            )
-
-    total_pnl_pct = (
-        ((running_balance / initial_balance) - 1.0) * 100.0
-        if initial_balance > 1e-9
-        else 0.0
-    )
-    stats_commission = float(
-        sum(trade.get("commission", 0.0) or 0.0 for trade in stat_trades)
-    )
-
-    return {
-        "trades": len(stat_trades),
-        "trades_all": len(normalized_trades),
-        "excluded_end_of_data_trades": len(excluded_trades),
-        "total_pnl": _safe_float(total_pnl),
-        "profit_factor": _safe_float(profit_factor, pos_inf=99999.0),
-        "max_drawdown": _safe_float(max_drawdown),
-        "win_rate": _safe_float(win_rate),
-        "total_commission": _safe_float(stats_commission),
-        "wins": wins,
-        "losses": losses,
-        "avg_trade_pnl": _safe_float(avg_trade_pnl),
-        "sharpe_ratio": _safe_float(raw_results.get("sharpe_ratio", 0.0)),
-        "sortino_ratio": _safe_float(raw_results.get("sortino_ratio", 0.0)),
-        "consistency_score": _safe_float(raw_results.get("consistency_score", 0.0)),
-        "total_pnl_pct": _safe_float(total_pnl_pct),
-        "max_floating_dd": _safe_float(
-            raw_results.get("max_floating_dd", max_drawdown)
-        ),
-        "final_equity": _safe_float(
-            raw_results.get(
-                "final_equity",
-                running_balance
-                + sum(float(trade.get("pnl", 0.0) or 0.0) for trade in excluded_trades),
-            )
-        ),
-        "total_return_all": _safe_float(
-            raw_results.get(
-                "total_return_all",
-                (
-                    (
-                        (
-                            running_balance
-                            + sum(
-                                float(trade.get("pnl", 0.0) or 0.0)
-                                for trade in excluded_trades
-                            )
-                        )
-                        / initial_balance
-                        - 1.0
-                    )
-                    * 100.0
-                    if initial_balance > 1e-9
-                    else 0.0
-                ),
-            )
-        ),
-        "equity_curve": normalized_equity_curve,
-        "analytics_report": raw_results.get("analytics_report"),
-        "sample_trades": [
-            {
-                "entry_time": str(t.get("timestamp_entry")),
-                "exit_time": str(t.get("timestamp_exit")),
-                "direction": str(t.get("direction", "")),
-                "entry_price": _safe_float(t.get("entry_price", 0.0)),
-                "exit_price": _safe_float(t.get("exit_price", 0.0)),
-                "pnl": _safe_float(t.get("pnl", 0.0)),
-                "commission": _safe_float(t.get("commission", 0.0)),
-                "exit_reason": str(t.get("exit_reason", "")),
-            }
-            for t in (stat_trades[-5:] if len(stat_trades) > 5 else stat_trades)
-        ],
-    }
-
-
-# --- 5. Main async logic for backtest ---
 async def _single_symbol_backtest_body(
     celery_task,
     task_id: str,
@@ -772,6 +521,8 @@ async def _single_symbol_backtest_body(
     symbol: str,
     session: AsyncSession,
     progress_callback: Callable,
+    *,
+    cloud_job=False,
 ):
     """
     This function contains logic for ONE symbol and accepts an already created session.
@@ -816,11 +567,17 @@ async def _single_symbol_backtest_body(
         start_dt = db_run.start_date
         end_dt = db_run.end_date
 
+        from bot_module.trainer import Trainer
+
         trainer = Trainer()
 
         # Correctly extract parameters, including nested JSON, to determine requirements
         request_params = run_request_schema.params or {}
         params_for_requirements = request_params.copy()
+        engine = schemas.normalize_backtest_engine(
+            request_params.get("backtest_engine"), default="vector"
+        )
+        cloud_precision = cloud_job and engine == "kline"
 
         required_data = trainer.get_data_requirements_for_strategy(
             strategy_name=run_request_schema.strategy_name,
@@ -837,6 +594,17 @@ async def _single_symbol_backtest_body(
             market_type=run_request_schema.market_type,
         )
 
+        if cloud_precision:
+            missing = sorted(
+                kind
+                for kind in required_data
+                if historical_data.get(kind) is None or historical_data[kind].empty
+            )
+            if missing:
+                raise ValueError(
+                    f"Cloud Precision requires the missing data sets {', '.join(missing)}."
+                )
+
         if not historical_data or not any(
             df is not None and not df.empty for df in historical_data.values()
         ):
@@ -845,25 +613,6 @@ async def _single_symbol_backtest_body(
         celery_task.update_state(
             state="PROGRESS", meta={"status": f"Running backtest for {symbol}..."}
         )
-
-        # For classic strategies, all settings from the modal window reside within 'params' -> 'config'
-        config_payload = request_params.get(
-            "config", request_params
-        )  # If 'config' is not present, take 'params' in full
-
-        # Now all parameters are read from a single place - config_payload
-        # Use run_request_schema for top-level parameters (symbol, dates), and config_payload for everything else
-        min_foundation_weight_threshold = (
-            run_request_schema.min_foundation_weight_threshold
-            if run_request_schema.min_foundation_weight_threshold is not None
-            else config_payload.get("min_foundation_weight_threshold")
-        )
-        foundation_weights = (
-            run_request_schema.foundation_weights
-            if run_request_schema.foundation_weights is not None
-            else config_payload.get("foundation_weights")
-        )
-        use_ml_confirmation_flag = config_payload.get("use_ml_confirmation", False)
 
         logger.info(
             f"Task {task_id} (Symbol: {symbol}): Loading user's actual risk configuration from DB..."
@@ -896,117 +645,27 @@ async def _single_symbol_backtest_body(
                 f"Task {task_id} (Symbol: {symbol}): Successfully loaded backtest risk params: {backtest_risk_params}"
             )
 
-        engine = schemas.normalize_backtest_engine(
-            request_params.get("backtest_engine"), default="vector"
+        from bot_module.backtest_trade_output import insert_backtest_trade
+
+        backtester, results = await calculate_backtest(
+            run_request_schema,
+            task_id=task_id,
+            run_id=run_id,
+            symbol=symbol,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            trainer=trainer,
+            historical_data=historical_data,
+            actual_risk_params=actual_risk_params,
+            backtest_risk_params=backtest_risk_params,
+            initial_balance=config.BACKTEST_INITIAL_BALANCE,
+            progress_callback=progress_callback,
+            trade_output=partial(insert_backtest_trade, session, run_id),
+            db_session=session,
+            cloud_job=cloud_job,
         )
-
-        # Pre-fetch exchange info for the symbol
-        all_exchange_info = trainer._get_exchange_info()
-        symbol_exchange_info = all_exchange_info.get(symbol, {})
-
         if engine == "vector":
-            logger.info(
-                f"Task {task_id} (Symbol: {symbol}): Initializing FastVectorBacktester..."
-            )
-            start_date_str = start_dt.isoformat() if start_dt else None
-            end_date_str = end_dt.isoformat() if end_dt else None
-
-            backtester = FastVectorBacktester(
-                historical_data=historical_data,
-                strategy_json=request_params,
-                params=request_params,
-                use_oracle=request_params.get("use_oracle", False),
-                start_date=start_date_str,
-                end_date=end_date_str,
-                initial_balance=config.BACKTEST_INITIAL_BALANCE,
-                risk_params=actual_risk_params,
-                backtest_risk_params=backtest_risk_params,
-                execution_config=trainer.backtest_execution_config,
-                strategy_defaults=trainer.strategy_defaults,
-                symbol=symbol,
-                strategy_name=run_request_schema.strategy_name,
-                market_type=run_request_schema.market_type,
-                actual_trading_start_dt=start_dt,
-                exchange_info=symbol_exchange_info,
-            )
-            raw_vector_results = backtester.run()
-            normalized_vector_trades, total_vector_commission = (
-                _normalize_vector_trade_records(
-                    raw_vector_results.get("trades", []),
-                    run_id=run_id,
-                    initial_balance=config.BACKTEST_INITIAL_BALANCE,
-                    commission_pct=getattr(backtester, "commission_pct", 0.0),
-                )
-            )
-            results = _normalize_vector_results(
-                raw_results=raw_vector_results,
-                normalized_trades=normalized_vector_trades,
-                total_commission=total_vector_commission,
-                initial_balance=config.BACKTEST_INITIAL_BALANCE,
-            )
-            visible_vector_trades, _ = _split_trades_for_stats(normalized_vector_trades)
-
-            for normalized_trade in visible_vector_trades:
-                db_trade = models.BacktestTrade(
-                    backtest_run_id=run_id,
-                    client_order_id=normalized_trade["client_order_id"],
-                    direction=normalized_trade["direction"],
-                    timestamp_entry=normalized_trade["timestamp_entry"],
-                    timestamp_exit=normalized_trade["timestamp_exit"],
-                    entry_price=normalized_trade["entry_price"],
-                    exit_price=normalized_trade["exit_price"],
-                    quantity=normalized_trade["quantity"],
-                    pnl=normalized_trade["pnl"],
-                    commission=normalized_trade["commission"],
-                    exit_reason=normalized_trade["exit_reason"],
-                    decision_trace_json=normalized_trade["decision_trace_json"],
-                    l2_entry_slippage_usd=0.0,
-                    l2_exit_slippage_usd=0.0,
-                )
-                session.add(db_trade)
-                await session.flush()
-
-                for execution in normalized_trade["executions"]:
-                    session.add(
-                        models.BacktestTradeExecution(
-                            trade_id=db_trade.id,
-                            timestamp=execution["timestamp"],
-                            price=execution["price"],
-                            quantity=execution["quantity"],
-                            type=execution["type"],
-                        )
-                    )
-
             await session.commit()
-
-        else:
-            logger.info(
-                f"Task {task_id} (Symbol: {symbol}): Initializing DepthSightBacktester..."
-            )
-            backtester = DepthSightBacktester(
-                strategy_name=run_request_schema.strategy_name,
-                symbol=symbol,
-                params=request_params,
-                market_type=run_request_schema.market_type,
-                min_foundation_weight_threshold=min_foundation_weight_threshold,
-                foundation_weights=foundation_weights,
-                enable_ml_confirmation_backtest=use_ml_confirmation_flag,
-                historical_data=historical_data,
-                initial_balance=config.BACKTEST_INITIAL_BALANCE,
-                min_trades_required=0,
-                risk_params=actual_risk_params,
-                backtest_risk_params=backtest_risk_params,
-                execution_config=trainer.backtest_execution_config,
-                strategy_defaults=trainer.strategy_defaults,
-                actual_trading_start_dt=start_dt,
-                run_id=run_id,
-                db_session=session,
-                progress_callback=progress_callback,
-                ml_training_config={},
-                ml_sim_log_path=None,
-                exchange_info=symbol_exchange_info,
-            )
-            results = await backtester.run_async()
 
         if not results:
             raise ValueError(f"Backtester returned no results for {symbol}.")
@@ -1019,58 +678,11 @@ async def _single_symbol_backtest_body(
         # This prevents the MissingGreenlet error during lazy loading.
         await session.refresh(db_run)
 
-        if results and isinstance(results, dict):
-            kpis = results.get("kpis", results)
-            if kpis:
-                trades_count = kpis.get("trades", 0)
+        from api.backtest_research_state import award_backtest_achievements
 
-                # Grant achievements based on KPIs
-                if kpis.get("sharpe_ratio", 0) > 2.0:
-                    await grant_achievement(session, user_id, "alpha_hunter")
-
-                if kpis.get("sharpe_ratio", 0) < -2.0:
-                    await grant_achievement(session, user_id, "underminer")
-
-                if trades_count >= 20 and kpis.get("win_rate", 0) > 0.8:
-                    await grant_achievement(session, user_id, "sniper")
-
-                max_drawdown_pct = kpis.get(
-                    "max_drawdown_pct", kpis.get("max_drawdown", 100)
-                )
-                if trades_count >= 50 and max_drawdown_pct < 0.05:
-                    await grant_achievement(session, user_id, "hard_nut")
-
-                if kpis.get("profit_factor", 0) > 3.0:
-                    await grant_achievement(session, user_id, "money_printer")
-
-                if trades_count >= 10 and kpis.get("win_rate", 0) == 1.0:
-                    await grant_achievement(session, user_id, "flawless_victory")
-
-                if kpis.get("max_consecutive_wins", 0) >= 10:
-                    await grant_achievement(session, user_id, "winning_streak")
-
-            # Grant marathon_runner achievement
-            if (end_dt - start_dt).days > 365:
-                await grant_achievement(session, user_id, "marathon_runner")
-
-            # Phoenix achievement logic
-            equity_curve = results.get("equity_curve", [])
-            if len(equity_curve) > 1:
-                max_equity = equity_curve[0][1]
-                in_drawdown = False
-
-                for _, equity in equity_curve:
-                    if equity > max_equity:
-                        if in_drawdown:
-                            # We have recovered from a drawdown and made a new high
-                            await grant_achievement(session, user_id, "phoenix")
-                            break  # Grant only once per backtest
-                        max_equity = equity
-                        in_drawdown = False
-
-                    drawdown_pct = (max_equity - equity) / max_equity
-                    if drawdown_pct > 0.10 and not in_drawdown:
-                        in_drawdown = True
+        await award_backtest_achievements(
+            session, user_id, results, start_dt, end_dt, grant=grant_achievement
+        )
 
         if hasattr(backtester, "strategy_instance") and backtester.strategy_instance:
             strategy = backtester.strategy_instance
@@ -1225,7 +837,7 @@ async def _single_symbol_backtest_body(
 
 
 async def _async_backtest_logic(
-    celery_task, task_id: str, backtest_params: dict, user_id: int
+    celery_task, task_id: str, backtest_params: dict, user_id: int, *, cloud_job=False
 ):
     """
     Main async logic for backtest execution.
@@ -1261,16 +873,20 @@ async def _async_backtest_logic(
     if not symbols_to_run:
         raise ValueError("No valid symbols provided for the backtest.")
 
-    logger.info(
-        f"Task {task_id}: Received request for symbols: {symbols_to_run} with params: {backtest_params}"
-    )
+    if cloud_job:
+        logger.info("Cloud backtest %s started", task_id)
+    else:
+        logger.info(
+            f"Task {task_id}: Received request for symbols: {symbols_to_run} with params: {backtest_params}"
+        )
 
     async with get_isolated_worker_session() as session:
         try:
-            await crud.create_task(
-                session, user_id, task_id, "backtest", backtest_params
-            )
-            await session.commit()
+            if not cloud_job:
+                await crud.create_task(
+                    session, user_id, task_id, "backtest", backtest_params
+                )
+                await session.commit()
 
             total_symbols = len(symbols_to_run)
             last_update_time = 0
@@ -1365,6 +981,7 @@ async def _async_backtest_logic(
                     symbol,
                     session,
                     current_progress_callback,
+                    cloud_job=cloud_job,
                 )
                 all_symbols_results.update(symbol_result)
 
@@ -1374,9 +991,14 @@ async def _async_backtest_logic(
                         logger.info(
                             f"Task {task_id}: Enqueuing analytics processing for run_id: {run_id}"
                         )
-                        process_backtest_analytics_task.delay(
-                            run_id=run_id, user_id=user_id
-                        )
+                        if cloud_job:
+                            await _async_process_backtest_analytics_logic(
+                                run_id, user_id
+                            )
+                        else:
+                            process_backtest_analytics_task.delay(
+                                run_id=run_id, user_id=user_id
+                            )
 
             # Check for first backtest achievement
             result = await session.execute(
@@ -1431,67 +1053,9 @@ async def _async_process_backtest_analytics_logic(run_id: str, user_id: int):
                     )
                     return
 
-                strategy_config = None
-                strategy_config_id = None
-                config_data_for_parser = {}
+                from api.backtest_research_state import persist_backtest_analytics
 
-                if backtest_run.strategy_name:
-                    result = await session.execute(
-                        select(models.StrategyConfig).filter_by(
-                            name=backtest_run.strategy_name, user_id=user_id
-                        )
-                    )
-                    strategy_config = result.scalars().first()
-
-                if strategy_config:
-                    strategy_config_id = strategy_config.id
-                    config_data_for_parser = strategy_config.config_data or {}
-                else:
-                    logger.warning(
-                        f"Could not find a matching StrategyConfig named '{backtest_run.strategy_name}' for user {user_id}. Analytics for filters/management blocks may be incomplete."
-                    )
-                    config_data_for_parser = backtest_run.parameters_json or {}
-
-                config_parser = StrategyConfigParser(config_data_for_parser)
-                used_filters = config_parser.get_used_filters()
-                used_management_blocks = config_parser.get_used_management_blocks()
-
-                for trade in backtest_run.trades:
-                    if not trade.direction:
-                        logger.warning(
-                            f"Skipping analytics for trade {trade.id} in run {run_id} because direction is missing."
-                        )
-                        continue
-                    if (
-                        _normalize_exit_reason(trade.exit_reason)
-                        in STATS_EXCLUDED_EXIT_REASONS
-                    ):
-                        continue
-
-                    trace_parser = DecisionTraceParser(trade.decision_trace_json or {})
-                    used_foundations = trace_parser.get_used_foundations()
-                    pnl = trade.pnl or 0
-                    win_rate_contribution = 1 if pnl > 0 else -1 if pnl < 0 else 0
-                    profit_factor_gross_profit = pnl if pnl > 0 else 0
-                    profit_factor_gross_loss = abs(pnl) if pnl < 0 else 0
-
-                    analytics_data = schemas.TradeAnalyticsCreate(
-                        user_id=user_id,
-                        source_type="backtest",
-                        source_trade_id=str(trade.id),
-                        strategy_config_id=strategy_config_id,
-                        symbol=backtest_run.symbol,
-                        direction=trade.direction,
-                        timestamp_close=trade.timestamp_exit,
-                        pnl_usd=pnl,
-                        win_rate_contribution=win_rate_contribution,
-                        profit_factor_gross_profit=profit_factor_gross_profit,
-                        profit_factor_gross_loss=profit_factor_gross_loss,
-                        used_foundations=used_foundations,
-                        used_filters=used_filters,
-                        used_management_blocks=used_management_blocks,
-                    )
-                    await crud.create_trade_analytics(session, analytics_data)
+                await persist_backtest_analytics(session, backtest_run, user_id)
 
                 await session.commit()
                 logger.info(
@@ -1645,88 +1209,28 @@ async def _async_portfolio_backtest_logic(
         session_factory = get_session_for_worker()
         async with session_factory() as session:
             try:
-                await crud.create_task(
-                    session, user_id, task_id, "portfolio_backtest", request_dict
-                )
-                await session.commit()
+                if cloud_task_id.get() != task_id:
+                    await crud.create_task(
+                        session, user_id, task_id, "portfolio_backtest", request_dict
+                    )
+                    await session.commit()
                 logger.info(
                     f"Portfolio backtest task {task_id} for user {user_id} created in DB."
                 )
 
-                celery_task.update_state(
-                    state="PROGRESS", meta={"status": "Parsing request..."}
+                from bot_module.research_calculations import calculate_portfolio
+
+                results_to_store = await calculate_portfolio(
+                    celery_task,
+                    task_id,
+                    request_dict,
+                    cloud=bool(cloud_task_id.get()),
                 )
-                try:
-                    request_data = schemas.PortfolioBacktestRunRequest(**request_dict)
-                except Exception as e_parse:
-                    logger.error(
-                        f"Task {task_id}: Failed to parse PortfolioBacktestRunRequest: {e_parse}",
-                        exc_info=True,
+
+                if cloud_task_id.get() != task_id:
+                    await crud.update_task_status(
+                        session, task_id, "COMPLETED", results_to_store, None
                     )
-                    raise ValueError(f"Invalid request data format: {e_parse}")
-
-                start_dt_obj = datetime.fromisoformat(
-                    request_data.start_date.replace("Z", "+00:00")
-                    if "Z" in request_data.start_date
-                    else request_data.start_date
-                )
-                end_dt_obj = datetime.fromisoformat(
-                    request_data.end_date.replace("Z", "+00:00")
-                    if "Z" in request_data.end_date
-                    else request_data.end_date
-                )
-                contracts_for_backtester = [
-                    c.model_dump(exclude_none=True) for c in request_data.contracts
-                ]
-
-                celery_task.update_state(
-                    state="PROGRESS",
-                    meta={"status": "Initializing PortfolioBacktester..."},
-                )
-                portfolio_backtester = PortfolioBacktester(
-                    initial_balance=request_data.initial_balance,
-                    start_date=start_dt_obj,
-                    end_date=end_dt_obj,
-                    contracts=contracts_for_backtester,
-                    global_risk_limits=request_data.global_risk_limits,
-                    l2_storage_path=request_data.l2_storage_path,
-                )
-
-                celery_task.update_state(
-                    state="PROGRESS", meta={"status": "Running portfolio backtest..."}
-                )
-                results_dict = await portfolio_backtester.run_backtest()
-
-                if not results_dict:
-                    raise ValueError("PortfolioBacktester returned no results.")
-
-                celery_task.update_state(
-                    state="PROGRESS",
-                    meta={
-                        "status": "Validating and saving portfolio backtest results..."
-                    },
-                )
-                try:
-                    if "equity_curve" in results_dict and results_dict["equity_curve"]:
-                        results_dict["equity_curve"] = [
-                            (
-                                ts.isoformat() if isinstance(ts, datetime) else str(ts),
-                                val,
-                            )
-                            for ts, val in results_dict["equity_curve"]
-                        ]
-                    validated_results = schemas.PortfolioBacktestResult(**results_dict)
-                    results_to_store = validated_results.model_dump()
-                except Exception as e_val:
-                    logger.error(
-                        f"Task {task_id}: Failed to validate PortfolioBacktestResult: {e_val}",
-                        exc_info=True,
-                    )
-                    raise ValueError(f"Result validation error: {e_val}")
-
-                await crud.update_task_status(
-                    session, task_id, "COMPLETED", results_to_store, None
-                )
                 await session.commit()
 
                 logger.info(
@@ -1818,74 +1322,20 @@ def run_optimization_task(self, optimization_params: dict, user_id: int):
 
     run_async_from_sync(check_and_grant_first_optimization_achievement(user_id))
 
-    def optuna_progress_callback(study, trial):
-        best_trial_data = None
-        if study.best_trial:
-            best_trial_data = schemas.OptimizationTrial(
-                trial_number=study.best_trial.number,
-                params=study.best_trial.params,
-                value=study.best_trial.value,
-                datetime_start=study.best_trial.datetime_start,
-                datetime_complete=study.best_trial.datetime_complete,
-            )
-        current_trial_data = schemas.OptimizationTrial(
-            trial_number=trial.number,
-            params=trial.params,
-            value=trial.value,
-            datetime_start=trial.datetime_start,
-            datetime_complete=trial.datetime_complete,
-        )
-        progress_payload = schemas.OptimizationProgressInfo(
-            current_trial_number=trial.number,
-            total_trials_planned=study.n_trials
-            if hasattr(study, "n_trials") and study.n_trials
-            else None,
-            best_trial_so_far=best_trial_data,
-            recent_trials=[current_trial_data],
-            status_message=f"Completed trial {trial.number + 1}.",
-        )
-        self.update_state(
-            state="PROGRESS",
-            meta={"progress_info": progress_payload.model_dump(exclude_none=True)},
-        )
-        logger.info(
-            f"Optimization Task {task_id}: Updated progress for trial {trial.number}"
-        )
-
     redis_key = f"concurrent_tasks:user:{user_id}"
     try:
-        trainer = Trainer()
-        self.update_state(
-            state="PROGRESS",
-            meta={
-                "progress_info": schemas.OptimizationProgressInfo(
-                    current_trial_number=0, status_message="Starting optimization..."
-                ).model_dump()
-            },
-        )
+        from bot_module.research_calculations import calculate_optimization
+
         result = run_async_from_sync(
-            trainer.run_single_optimization(
-                strategy_name=optimization_params["strategy_name"],
-                symbol=optimization_params["symbol"],
-                start_dt=datetime.fromisoformat(
-                    optimization_params["start_date"].rstrip("Z")
-                ),
-                end_dt=datetime.fromisoformat(
-                    optimization_params["end_date"].rstrip("Z")
-                ),
-                optuna_config=optimization_params.get("optuna_config") or {},
-                progress_callback=optuna_progress_callback,
-            )
+            calculate_optimization(self, task_id, optimization_params)
         )
-        if not result:
-            raise ValueError("Optimization returned no results.")
         logger.info(f"Optimization task {task_id} completed successfully.")
         return result
     except Exception as e:
         logger.error(f"Optimization task {task_id} failed: {e}", exc_info=True)
         raise
     finally:
-        if redis_client_for_tasks:
+        if redis_client_for_tasks and not cloud_task_id.get():
             try:
                 # Check if key exists, only then decrement
                 if redis_client_for_tasks.exists(redis_key):
@@ -1942,9 +1392,14 @@ def run_portfolio_backtest_task(self, request_data_dict: Dict, user_id: int):
             f"Portfolio backtest task {task_id} completed successfully with results."
         )
         if results and results.get("run_id"):
-            process_backtest_analytics_task.delay(
-                run_id=results.get("run_id"), user_id=user_id
-            )
+            if cloud_task_id.get():
+                run_async_from_sync(
+                    _async_process_backtest_analytics_logic(results["run_id"], user_id)
+                )
+            else:
+                process_backtest_analytics_task.delay(
+                    run_id=results["run_id"], user_id=user_id
+                )
         return results
     except Exception as e:
         logger.critical(
@@ -1953,7 +1408,7 @@ def run_portfolio_backtest_task(self, request_data_dict: Dict, user_id: int):
         )
         raise
     finally:
-        if redis_client_for_tasks:
+        if redis_client_for_tasks and not cloud_task_id.get():
             try:
                 # Check if key exists, only then decrement
                 if redis_client_for_tasks.exists(redis_key):
@@ -2029,6 +1484,8 @@ async def _async_evaluate_strategy(
                     "execution_config", {"commission_pct": 0.001, "slippage_pct": 0.0}
                 )
                 strategy_defaults_gs = {"GeneticStrategy": {}}
+                from bot_module.depthsight_backtester import DepthSightBacktester
+
                 backtester = DepthSightBacktester(
                     strategy_name="GeneticStrategy",
                     symbol=symbol,
@@ -2147,54 +1604,6 @@ async def _async_run_genetic_search(celery_task, run_id: str, user_id: int):
                 )
                 raise
 
-        # === PHASE 2: Load data (outside of session context) ===
-        total_start_dt = datetime.fromisoformat(
-            data_start_date_iso.replace("Z", "+00:00")
-        )
-        total_end_dt = datetime.fromisoformat(data_end_date_iso.replace("Z", "+00:00"))
-        screening_duration_days = (total_end_dt - total_start_dt).days * 0.3
-        screening_end_dt = total_start_dt + timedelta(
-            days=max(1, int(screening_duration_days))
-        )
-
-        # Always load 1m data for resampling to higher timeframes
-        logger.info(
-            f"Task {task_id}: Loading 1m data for {target_symbol} from {total_start_dt} to {screening_end_dt}"
-        )
-        screening_df_1m = await download_klines(
-            target_symbol, "1m", total_start_dt, screening_end_dt
-        )
-
-        if screening_df_1m is None or screening_df_1m.empty:
-            # Update status to FAILED in new session
-            async with session_factory() as session:
-                db_run_err = await session.get(models.GeneticRun, run_id)
-                if db_run_err:
-                    db_run_err.status = "FAILED"
-                    db_run_err.error_message = (
-                        f"Failed to load screening data for {target_symbol}"
-                    )
-                    db_run_err.completed_at = datetime.now(timezone.utc)
-                    await session.commit()
-            raise ValueError(f"Failed to load screening data for {target_symbol}")
-
-        # Resample 1m data to multiple timeframes (5m, 15m, 1h, 4h)
-        logger.info(
-            f"Task {task_id}: Resampling 1m data to multiple timeframes for MTF support..."
-        )
-        mtf_data = resample_to_timeframes(
-            screening_df_1m, ["1m", "5m", "15m", "1h", "4h"]
-        )
-        logger.info(
-            f"Task {task_id}: Created MTF data with timeframes: {list(mtf_data.keys())}"
-        )
-        for tf, df in mtf_data.items():
-            logger.info(f"  - {tf}: {len(df)} bars")
-
-        # === PHASE 3: Run genetic algorithm (CPU-bound, no DB needed) ===
-        # GeneticStrategyFinder expects training_data as Dict[symbol, Dict[timeframe, DataFrame]]
-        training_data = {target_symbol: mtf_data}
-
         # === SEED STRATEGY SUPPORT ===
         seed_population = []
         keep_structure = False
@@ -2238,14 +1647,6 @@ async def _async_run_genetic_search(celery_task, run_id: str, user_id: int):
                     logger.info(
                         f"Task {task_id}: Using {len(seed_population)} uploaded seed strategies"
                     )
-
-        gs_finder = GeneticStrategyFinder(
-            training_data=training_data,
-            run_config=run_config,
-            run_id=run_id,
-            seed_population=seed_population if seed_population else None,
-            keep_structure=keep_structure,
-        )
 
         def progress_callback(data):
             current_progress_data = schemas.GeneticRunProgress(
@@ -2292,8 +1693,18 @@ async def _async_run_genetic_search(celery_task, run_id: str, user_id: int):
         logger.info(
             f"Task {task_id}: Starting Phase 1: Fast screening with GeneticStrategyFinder..."
         )
-        hall_of_fame = gs_finder.run(
-            map_function=map, progress_callback=progress_callback
+        from bot_module.research_calculations import calculate_genetic
+
+        hall_of_fame = await calculate_genetic(
+            task_id,
+            run_id,
+            run_config,
+            target_symbol,
+            data_start_date_iso,
+            data_end_date_iso,
+            seed_population,
+            keep_structure,
+            progress_callback,
         )
 
         logger.info(
@@ -2315,6 +1726,15 @@ async def _async_run_genetic_search(celery_task, run_id: str, user_id: int):
                 top_n_to_save = run_config.get("hof_size_to_save", 10)
                 dispatched_hof_tasks = 0
 
+                if cloud_task_id.get():
+                    from api.cloud_compute import (
+                        ComputeUnavailable,
+                        hold_compute_lock,
+                        reserve_backtest,
+                    )
+
+                    await hold_compute_lock(session)
+
                 for result in hall_of_fame[:top_n_to_save]:
                     strategy_json_to_save = result["strategy_json"]
                     fitness_score_from_ga = result["fitness_score"]
@@ -2334,14 +1754,30 @@ async def _async_run_genetic_search(celery_task, run_id: str, user_id: int):
                     }
 
                     try:
-                        hof_backtest_task = run_backtest_task.delay(
-                            backtest_params_for_hof_task, user_id
-                        )
-                        dispatched_hof_tasks += 1
-
                         kpis_from_ga = result["kpis_json"]
-                        kpis_from_ga["status"] = "PENDING_EVALUATION"
-                        kpis_from_ga["backtest_task_id"] = hof_backtest_task.id
+                        if cloud_task_id.get():
+                            try:
+                                hof_task_id = await reserve_backtest(
+                                    session,
+                                    user_id,
+                                    backtest_params_for_hof_task,
+                                    9,
+                                    engine="vector",
+                                    parent_task_id=task_id,
+                                )
+                            except ComputeUnavailable as exc:
+                                hof_task_id = None
+                                kpis_from_ga["evaluation_error"] = str(exc)
+                        else:
+                            hof_task_id = run_backtest_task.delay(
+                                backtest_params_for_hof_task, user_id
+                            ).id
+                        if hof_task_id:
+                            dispatched_hof_tasks += 1
+                            kpis_from_ga["status"] = "PENDING_EVALUATION"
+                            kpis_from_ga["backtest_task_id"] = hof_task_id
+                        else:
+                            kpis_from_ga["status"] = "EVALUATION_UNAVAILABLE"
 
                         await crud.create_found_strategy(
                             db=session,
@@ -2403,7 +1839,7 @@ def run_genetic_search_task(self, run_id: str, user_id: int):
         )
         raise
     finally:
-        if redis_client_for_tasks:
+        if redis_client_for_tasks and not cloud_task_id.get():
             try:
                 # Check if key exists, only then decrement
                 if redis_client_for_tasks.exists(redis_key):
@@ -2445,6 +1881,8 @@ async def _async_generate_dataset_logic(
                         meta={"status": "Initializing data generator..."},
                     )
                 params = db_run.parameters_json
+                from bot_module.dataset_generator import DatasetGenerator
+
                 generator = DatasetGenerator(run_params=params, user_id=user_id)
                 final_df, feature_names = await generator.generate()
                 if final_df is None:
@@ -2452,16 +1890,23 @@ async def _async_generate_dataset_logic(
                 dataset_path = Path(config.DATASETS_STORAGE_PATH) / f"{run_id}.parquet"
                 dataset_path.parent.mkdir(parents=True, exist_ok=True)
                 final_df.to_parquet(dataset_path, index=False)
+                artifact = str(dataset_path)
+                if cloud_task_id.get():
+                    from bot_module.cloud_artifacts import save_artifact
+
+                    artifact = await asyncio.to_thread(
+                        save_artifact, dataset_path, user_id, run_id, "dataset"
+                    )
                 db_run.status = "COMPLETED"
                 db_run.completed_at = datetime.now(timezone.utc)
-                db_run.file_path = str(dataset_path)
+                db_run.file_path = artifact
                 db_run.feature_list = feature_names
                 db_run.dataset_shape = {
                     "rows": len(final_df),
                     "cols": len(final_df.columns),
                 }
                 await db_session.commit()
-                return {"status": "Completed", "file_path": str(dataset_path)}
+                return {"status": "Completed", "file_path": artifact}
             except Exception as e:
                 logger.error(
                     f"Dataset generation task (Run ID: {run_id}) failed: {e}",
@@ -2498,7 +1943,7 @@ def generate_dataset_task(self, run_id: str, user_id: int):
         logger.critical(f"Dataset generation task {task_id} FAILED: {e}", exc_info=True)
         raise
     finally:
-        if redis_client_for_tasks:
+        if redis_client_for_tasks and not cloud_task_id.get():
             try:
                 # Check if key exists, only then decrement
                 if redis_client_for_tasks.exists(redis_key):
@@ -2539,7 +1984,7 @@ async def _async_train_model_logic(
                         state="PROGRESS", meta={"status": "Starting model training..."}
                     )
                 dataset_path = db_run.dataset.file_path
-                if not dataset_path or not Path(dataset_path).exists():
+                if not dataset_path:
                     raise FileNotFoundError(f"Dataset file not found: {dataset_path}")
                 training_params = db_run.parameters_json
                 model_type = training_params.get("model_type")
@@ -2553,26 +1998,53 @@ async def _async_train_model_logic(
                 report_output_path = Path(config.REPORTS_STORAGE_PATH) / report_filename
                 model_output_path.parent.mkdir(parents=True, exist_ok=True)
                 report_output_path.parent.mkdir(parents=True, exist_ok=True)
-                training_config = {
-                    "data_file": dataset_path,
-                    "model_out": str(model_output_path),
-                    "report_out": str(report_output_path),
-                    "model_type": model_type,
-                    "feature_set_name": db_run.dataset.name,
-                    "use_all_numeric_features": True,
-                    **(training_params.get("hyperparameters") or {}),
-                }
+                from bot_module.research_calculations import train_model
+
                 loop = asyncio.get_running_loop()
-                model_path_result, report_path_result = None, None
+
+                from bot_module.cloud_artifacts import is_cloud_artifact, open_artifact
+
+                cloud_training = bool(cloud_task_id.get())
+                if (
+                    not cloud_training
+                    and not is_cloud_artifact(dataset_path)
+                    and not Path(dataset_path).exists()
+                ):
+                    raise FileNotFoundError("Dataset file not found")
+
+                def train_from_artifact():
+                    with open_artifact(dataset_path, user_id) as local_path:
+                        if cloud_training and not local_path.is_file():
+                            raise FileNotFoundError("Dataset file not found")
+                        scoped = cloud_training or is_cloud_artifact(dataset_path)
+                        return train_model(
+                            training_params,
+                            str(local_path) if scoped else dataset_path,
+                            model_output_path,
+                            report_output_path,
+                            db_run.dataset.name,
+                            scoped=cloud_training,
+                        )
+
+                training_result = await loop.run_in_executor(None, train_from_artifact)
                 if "River" in model_type:
-                    model_path_result, report_path_result = await loop.run_in_executor(
-                        None, run_river_training_from_config, training_config
-                    )
+                    model_path_result, report_path_result = training_result
                 else:
-                    report_path_result = await loop.run_in_executor(
-                        None, run_sklearn_training_from_config, training_config
+                    report_path_result = training_result
+                    model_path_result = (
+                        str(model_output_path) if model_output_path.is_file() else None
                     )
-                    model_path_result = "N/A for sklearn batch"
+                if cloud_task_id.get():
+                    from bot_module.cloud_artifacts import save_artifact
+
+                    if model_output_path.is_file():
+                        model_path_result = await asyncio.to_thread(
+                            save_artifact, model_output_path, user_id, run_id, "model"
+                        )
+                    if report_path_result:
+                        report_path_result = await asyncio.to_thread(
+                            save_artifact, report_path_result, user_id, run_id, "report"
+                        )
                 logger.info(
                     f"Training completed. Model: {model_path_result}, Report: {report_path_result}"
                 )
@@ -2637,7 +2109,7 @@ def train_model_task(self, run_id: str, user_id: int):
         logger.critical(f"Model training task {task_id} FAILED: {e}", exc_info=True)
         raise
     finally:
-        if redis_client_for_tasks:
+        if redis_client_for_tasks and not cloud_task_id.get():
             try:
                 # Check if key exists, only then decrement
                 if redis_client_for_tasks.exists(redis_key):
@@ -3017,7 +2489,13 @@ async def _async_watchdog_logic():
     async with get_isolated_worker_session() as session:
         try:
             running_db_tasks_result = await session.execute(
-                select(models.Task).where(models.Task.status == "RUNNING")
+                select(models.Task).where(
+                    models.Task.status == "RUNNING",
+                    # The cloud dispatcher owns these tasks, including terminal recovery.
+                    ~select(models.CloudComputeJob.task_id)
+                    .where(models.CloudComputeJob.task_id == models.Task.task_id)
+                    .exists(),
+                )
             )
             running_db_tasks = running_db_tasks_result.scalars().all()
 
@@ -3071,6 +2549,14 @@ def setup_periodic_tasks(sender, **kwargs):
             crontab(hour=12, minute=0),
             process_mining_epoch_task.s(),
         )
+        if os.getenv("DEPTH_NATIVE_BUILDER_FEE_CREDIT_ENABLED") == "1":
+            # Thin proof-only queue so native reports need not wait one day
+            # per bounded pass. No rewards are issued by this task.
+            sender.add_periodic_task(
+                crontab(minute="*/5"),
+                verify_native_mining_pending_task.s(),
+                expires=240,
+            )
     sender.add_periodic_task(
         crontab(hour=0, minute=5),
         check_expired_subscriptions.s(),
@@ -3302,75 +2788,67 @@ def process_mining_epoch_task():
     run_async_from_sync(_async_process_open_epochs())
 
 
-async def _acquire_epoch_lock(session, epoch_date) -> bool:
-    """Non-blocking session-level advisory lock for one epoch (B7 fix).
-
-    Without this, overlapping runs (beat redelivery, manual trigger while the
-    daily job runs) finalize the same epoch twice and double-credit mining
-    rewards via the read-modify-write on HubNode.total_mined. pg_try_advisory
-    never blocks: a contended epoch is skipped with a log, not queued.
-    Returns True when the lock is held (or when locks are unavailable, e.g.
-    SQLite in tests - single-threaded there, so proceeding preserves the old
-    behavior instead of breaking it).
-    """
-    lock_key = f"mining_epoch:{epoch_date.isoformat()}"
-    try:
-        bind = session.get_bind()
-        dialect = getattr(getattr(bind, "dialect", None), "name", "")
-    except Exception:
-        dialect = ""
-    if dialect and dialect != "postgresql":
-        # Skip cleanly instead of firing a statement that is guaranteed to
-        # fail: on PG a failed statement aborts the whole transaction, and the
-        # epoch would then silently half-process (this exact failure was
-        # observed in tests). Non-PG contexts are single-threaded anyway.
-        return True
-    try:
-        from sqlalchemy import text
-
-        res = await session.execute(
-            text("SELECT pg_try_advisory_lock(hashtext(:k))"), {"k": lock_key}
-        )
-        acquired = bool(res.scalar())
-        if not acquired:
-            logging.getLogger(__name__).warning(
-                f"[MINING] Epoch {epoch_date} is already being processed elsewhere. Skipping."
-            )
-        return acquired
-    except Exception as e:
-        # A failed lock attempt must not poison the epoch's own transaction
-        # (on PG any error aborts it). Roll back the empty transaction so the
-        # run proceeds exactly as before this guard existed, then continue.
-        try:
-            await session.rollback()
-        except Exception:
-            pass
-        logging.getLogger(__name__).warning(
-            f"[MINING] Advisory lock attempt failed ({e}); proceeding unlocked."
-        )
-        return True
-
-
-async def _release_epoch_lock(session, epoch_date) -> None:
-    """Best-effort unlock. The isolated worker engine is disposed after the
-    task anyway (closing the connection releases session locks), so this is
-    belt-and-braces for any future engine reuse."""
-    try:
-        bind = session.get_bind()
-        dialect = getattr(getattr(bind, "dialect", None), "name", "")
-    except Exception:
-        dialect = ""
-    if dialect and dialect != "postgresql":
+@celery_app.task(
+    name="tasks.verify_native_mining_pending",
+    ignore_result=True,
+    soft_time_limit=150,
+    time_limit=180,
+)
+def verify_native_mining_pending_task():
+    if (
+        os.getenv("IS_CENTRAL_HUB", "false").lower() != "true"
+        or os.getenv("DEPTH_NATIVE_BUILDER_FEE_CREDIT_ENABLED") != "1"
+        or os.getenv("MINING_SETTLEMENT_ENABLED", "true").lower() != "true"
+    ):
         return
-    try:
-        from sqlalchemy import text
+    run_async_from_sync(_async_verify_native_mining_pending())
 
-        await session.execute(
-            text("SELECT pg_advisory_unlock(hashtext(:k))"),
-            {"k": f"mining_epoch:{epoch_date.isoformat()}"},
+
+async def _async_verify_native_mining_pending():
+    from api.database import get_isolated_worker_session
+
+    # The Hub-only private module cannot be used on Community nodes.
+    try:
+        from hub_private.tasks import verify_native_pending_queue
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"hub_private", "hub_private.tasks"}:
+            raise
+        logger.error("[MINING] Native proof queue is unavailable")
+        return
+    async with get_isolated_worker_session() as session:
+        stats = await verify_native_pending_queue(session)
+        await session.commit()
+    logger.info("[MINING] Native proof queue: %s", stats)
+    return stats
+
+
+async def _acquire_epoch_lock(session, epoch_date) -> bool:
+    """Serialize all epoch settlement transactions, including different dates.
+
+    Adjacent epochs can credit the same nodes and claim the same late reports.
+    Hold the transaction lock on the session that writes the rewards and the
+    finalized marker. PostgreSQL releases it on commit, rollback or disconnect.
+    """
+    from sqlalchemy import text
+
+    try:
+        if session.get_bind().dialect.name == "sqlite":
+            # Unit-test backend. Postgres is required for concurrent settlement.
+            return True
+        result = await session.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtext(:key))"),
+            {"key": "depthsight:mining:settlement"},
         )
     except Exception:
-        pass
+        logger.exception(
+            "[MINING] Could not acquire settlement lock for %s", epoch_date
+        )
+        return False
+
+    if not result.scalar():
+        logger.info("[MINING] Another settlement is active, skipping %s", epoch_date)
+        return False
+    return True
 
 
 async def _async_process_open_epochs(
@@ -3388,9 +2866,16 @@ async def _async_process_open_epochs(
     identical to the old beat behavior.
     """
     from datetime import timedelta as _td
+    from sqlalchemy import and_, or_
     from sqlalchemy.future import select as _select
     from api.database import get_isolated_worker_session
     from api import models as _models
+    from bot_module.exchanges.native.mining_scope import (
+        MINING_PERP_TYPES,
+        NATIVE_MAINNET_MINING_VENUES,
+        legacy_epoch_pending_filter,
+        native_mainnet_mining_venue,
+    )
 
     today = datetime.now(timezone.utc).date()
     yesterday = today - _td(days=1)
@@ -3405,15 +2890,57 @@ async def _async_process_open_epochs(
     candidate_dates: set = set()
     async with get_isolated_worker_session() as session:
         try:
-            # Only live statuses: SKIPPED/REJECTED rows keep epoch NULL
-            # forever and would otherwise anchor their dates in every run,
-            # starving genuinely open dates under the per-run cap.
+            # Unproved/disallowed native observations must not occupy the
+            # catch-up date budget. The settlement verifier already revisits
+            # them in its bounded historical window on an ordinary epoch run.
+            report = _models.HubTelemetryReport
+            due_scope = legacy_epoch_pending_filter(report.exchange_id)
+            if os.getenv("DEPTH_NATIVE_BUILDER_FEE_CREDIT_ENABLED") == "1":
+                mining_cfg = await session.scalar(
+                    _select(_models.MiningConfig).limit(1)
+                )
+                enabled_native = (
+                    [
+                        venue
+                        for venue in NATIVE_MAINNET_MINING_VENUES
+                        if native_mainnet_mining_venue(
+                            venue, "futures", "LIVE", mining_cfg.eligible_exchanges
+                        )
+                    ]
+                    if mining_cfg and mining_cfg.is_mining_enabled
+                    else []
+                )
+                if enabled_native:
+                    receipt = _models.NativePerpFeeReceipt
+                    actual_payment = (
+                        _select(receipt.payment_id)
+                        .where(
+                            receipt.report_id == report.id,
+                            receipt.venue == report.exchange_id,
+                            receipt.network == "mainnet",
+                            receipt.amount_usdc > 0,
+                            receipt.amount_usdt_equiv > 0,
+                        )
+                        .exists()
+                    )
+                    due_scope = or_(
+                        due_scope,
+                        and_(
+                            report.exchange_id.in_(enabled_native),
+                            report.market_type.in_(MINING_PERP_TYPES),
+                            report.trade_mode == "LIVE",
+                            report.verification_status == "VERIFIED",
+                            report.is_verified.is_(True),
+                            report.is_mining_eligible.is_(True),
+                            actual_payment,
+                        ),
+                    )
+            # Only live statuses: SKIPPED/REJECTED rows never become epochs.
             res = await session.execute(
-                _select(_models.HubTelemetryReport.created_at).where(
-                    _models.HubTelemetryReport.epoch_date.is_(None),
-                    _models.HubTelemetryReport.verification_status.in_(
-                        ["PENDING", "VERIFIED"]
-                    ),
+                _select(report.created_at).where(
+                    report.epoch_date.is_(None),
+                    report.verification_status.in_(["PENDING", "VERIFIED"]),
+                    due_scope,
                     _models.HubTelemetryReport.created_at >= window_start_dt,
                     _models.HubTelemetryReport.created_at < today_start_dt,
                 )
@@ -3463,22 +2990,41 @@ async def _async_process_open_epochs(
     processed = []
     for day in dates:
         try:
-            await _async_process_mining_epoch(force_yesterday_date=day)
-            processed.append(day)
+            if await _async_process_mining_epoch(force_yesterday_date=day) is not False:
+                processed.append(day)
         except Exception as e:
             logger.error(f"[MINING] Catch-up loop failed for {day}: {e}", exc_info=True)
     return processed
 
 
+async def _verify_trades_in_settlement(session, verify, start, end):
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    # Legacy private releases commit on success. Bind them to this connection
+    # through a savepoint so only the settlement caller can release its lock.
+    async with AsyncSession(
+        bind=await session.connection(),
+        join_transaction_mode="create_savepoint",
+        expire_on_commit=False,
+    ) as verifier:
+        result = await verify(verifier, start, end)
+        if verifier.in_transaction():
+            await verifier.commit()
+        return result
+
+
 async def _async_process_mining_epoch(force_yesterday_date=None):
-    from datetime import timedelta
-    from sqlalchemy.sql import func
+    from sqlalchemy.sql import func, update
     from sqlalchemy.future import select
     from api.database import get_isolated_worker_session
     from api import models
     import logging
 
     logger = logging.getLogger(__name__)
+
+    if os.getenv("MINING_SETTLEMENT_ENABLED", "true").lower() != "true":
+        logger.info("[MINING] Settlement disabled on this deployment")
+        return False
 
     lag_days = int(os.getenv("MINING_EPOCH_LAG_DAYS", "1"))
     if force_yesterday_date:
@@ -3497,12 +3043,9 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
         return
 
     async with get_isolated_worker_session() as session:
-        lock_held = False
         try:
-            # B7: single-flight per epoch. Overlapping runs double-credit.
-            lock_held = await _acquire_epoch_lock(session, yesterday)
-            if not lock_held:
-                return
+            if not await _acquire_epoch_lock(session, yesterday):
+                return False
             # Get active mining configuration
             config_stmt = select(models.MiningConfig).limit(1)
             config_res = await session.execute(config_stmt)
@@ -3512,6 +3055,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     "[MINING] Mining is disabled or config not found. Skipping epoch processing."
                 )
                 return
+            settlement_transaction = session.get_transaction()
 
             import datetime as dt
 
@@ -3530,18 +3074,22 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
             #    catch-up loop settles their own day first).
             try:
                 from hub_private.tasks import verify_epoch_trades
-
-                await verify_epoch_trades(session, yesterday_start, yesterday_end)
-            except ImportError as import_exc:
+            except ModuleNotFoundError as import_exc:
+                if import_exc.name not in {"hub_private", "hub_private.tasks"}:
+                    raise
                 logger.error(
                     f"[MINING] hub_private verifier import failed: {import_exc!r}",
                     exc_info=True,
                 )
-            except Exception as v_exc:
-                logger.error(
-                    f"[MINING] Error running daily trade verification: {v_exc}",
-                    exc_info=True,
+            else:
+                await _verify_trades_in_settlement(
+                    session, verify_epoch_trades, yesterday_start, yesterday_end
                 )
+
+            # The private verifier participates in this transaction; it must not
+            # commit or roll back and thereby release the settlement lock.
+            if session.get_transaction() is not settlement_transaction:
+                raise RuntimeError("Trade verifier closed the settlement transaction")
 
             # Check if this epoch was already finalized
             epoch_stmt = select(models.MiningEpoch).where(
@@ -3557,6 +3105,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                 logger.info(
                     f"[MINING] Epoch {yesterday} is already finalized. Skipping."
                 )
+                await session.commit()
                 return
 
             # Only pick up reports that have NOT yet been attributed to any epoch
@@ -3627,6 +3176,43 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     )
                     reports = reports + credited
 
+            # Native venues use paid and independently proven builder
+            # receipts only. Exclude unproved, testnet, and disabled reports
+            # *before* the historical estimated-rebate safety net below.
+            from bot_module.exchanges.native.mining_scope import (
+                constrain_native_epoch_reports,
+                is_native_mining_exchange,
+                legacy_epoch_pending_filter,
+                native_paid_totals,
+            )
+
+            native_ids = [
+                r.id for r in reports if is_native_mining_exchange(r.exchange_id)
+            ]
+            if native_ids:
+                # Honor a Hub toggle changed while the independent verifier
+                # was reading its providers. Never settle from a stale allowlist.
+                await session.refresh(
+                    config, ["eligible_exchanges", "is_mining_enabled"]
+                )
+                enabled_native_fees = bool(
+                    config.is_mining_enabled
+                    and os.getenv("DEPTH_NATIVE_BUILDER_FEE_CREDIT_ENABLED") == "1"
+                )
+                actual_paid = (
+                    await native_paid_totals(
+                        session, models.NativePerpFeeReceipt, native_ids
+                    )
+                    if enabled_native_fees
+                    else {}
+                )
+                reports = constrain_native_epoch_reports(
+                    reports,
+                    actual_paid,
+                    enabled=enabled_native_fees,
+                    enabled_exchanges=config.eligible_exchanges,
+                )
+
             # The epoch waits only for ITS OWN day: manual (cabinet XLSX
             # upload) and automatic (broker API) confirmations alike. PENDING
             # reports from older days belong to older epochs' business and
@@ -3643,6 +3229,10 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     models.HubTelemetryReport.created_at >= yesterday_start,
                     models.HubTelemetryReport.created_at <= yesterday_end,
                     models.HubTelemetryReport.epoch_date.is_(None),
+                    # Native reports have a separate proof gate; a report
+                    # awaiting disabled/unproved mining must not stall CEX
+                    # rewards or a finalized legacy epoch.
+                    legacy_epoch_pending_filter(models.HubTelemetryReport.exchange_id),
                 )
                 .limit(1)
             )
@@ -3654,6 +3244,8 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     f"[MINING] Epoch {yesterday} has unverified PENDING reports. "
                     "Not finalizing; will retry on next run."
                 )
+                # Persist successfully verified reports without finalizing the epoch.
+                await session.commit()
                 return
 
             if not reports:
@@ -3672,7 +3264,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                         processed_at=dt.datetime.now(dt.timezone.utc),
                     )
                     session.add(epoch)
-                    await session.commit()
+                await session.commit()
                 return
 
             # Safety net: fill in estimated_rebate_usdt for reports where the
@@ -3910,9 +3502,9 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
             node_wallet_map = {}
             if active_node_ids:
                 node_w_res = await session.execute(
-                    select(models.HubNode.node_uuid, models.HubNode.wallet_address).where(
-                        models.HubNode.node_uuid.in_(active_node_ids)
-                    )
+                    select(
+                        models.HubNode.node_uuid, models.HubNode.wallet_address
+                    ).where(models.HubNode.node_uuid.in_(active_node_ids))
                 )
                 for _nid, _w in node_w_res.all():
                     if _w:
@@ -4058,8 +3650,9 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     continue
 
                 node_rebate = report.estimated_rebate_usdt or 0.0
-                mult = _resolve_report_mult(report)
-                trade_weighted = node_rebate * mult
+                # Use the exact effective weight stored during aggregation,
+                # including the personal NFT boost even with a configured venue multiplier.
+                trade_weighted = node_rebate * report.mining_multiplier
                 node_total_weighted = node_rewards[node_id].get("weighted_points", 0.0)
                 if node_total_weighted > 0:
                     report_share = trade_weighted / node_total_weighted
@@ -4276,8 +3869,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                 }
 
             # Per-report pass: compute net reward and fees (using GROSS base_reward).
-            # NOTE: the share must be WEIGHTED by the exchange multiplier, same
-            # as in pass 4 above. Splitting by raw rebate/total_rebate here
+            # NOTE: use the same effective exchange + NFT weight as in pass 4. Splitting by raw rebate/total_rebate here
             # would silently drop the multiplier for mixed-exchange nodes
             # (e.g. WEEX x1 + Bitget x2 on one node) and overwrite the
             # correct attribution with equal shares.
@@ -4289,7 +3881,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     continue
                 reward = node_rewards[node_id]
                 node_rebate = report.estimated_rebate_usdt or 0.0
-                trade_weighted = node_rebate * _resolve_report_mult(report)
+                trade_weighted = node_rebate * report.mining_multiplier
                 node_total_weighted = reward.get("weighted_points", 0.0)
                 if node_total_weighted <= 0 or trade_weighted <= 0:
                     report.reward_tokens = 0.0
@@ -4392,14 +3984,15 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                     )
                     session.add(ledger)
 
-                # Update node cumulative balance
-                node_stmt = select(models.HubNode).where(
-                    models.HubNode.node_uuid == node_id
+                # A promo claim can also credit this node while an epoch settles.
+                await session.execute(
+                    update(models.HubNode)
+                    .where(models.HubNode.node_uuid == node_id)
+                    .values(
+                        total_mined=func.coalesce(models.HubNode.total_mined, 0.0)
+                        + total_reward
+                    )
                 )
-                node_res = await session.execute(node_stmt)
-                node_obj = node_res.scalars().first()
-                if node_obj:
-                    node_obj.total_mined = (node_obj.total_mined or 0.0) + total_reward
 
             # Save the MiningEpoch state (update existing or create new)
             if existing_epoch:
@@ -4487,9 +4080,7 @@ async def _async_process_mining_epoch(force_yesterday_date=None):
                 f"[MINING] Error processing epoch {yesterday}: {e}", exc_info=True
             )
             await session.rollback()
-        finally:
-            if lock_held:
-                await _release_epoch_lock(session, yesterday)
+            return False
 
 
 @celery_app.task(name="sync_pending_telemetry_task")
@@ -4515,10 +4106,10 @@ def sync_pending_telemetry_task(limit: int = 50) -> Dict[str, Any]:
 
 
 async def _async_maybe_promote_to_community_impl(
-    session, memory_id: str, user_id: int, force: bool = False
+    session, memory_id: str, user_id: int, force: bool = False, *, commit: bool = True
 ) -> Dict[str, Any]:
     import re
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timezone
     from sqlalchemy import func, select
 
     # 1. Check user opt-in
@@ -4603,7 +4194,8 @@ async def _async_maybe_promote_to_community_impl(
     promoted = await crud.promote_memory_to_community(
         session, memory_id=memory.id, user_id=user_id
     )
-    await session.commit()
+    if commit:
+        await session.commit()
     logger.info(
         f"[COMMUNITY_MEMORY] Successfully promoted memory {memory_id} to community pool (new ID: {promoted.id if promoted else 'none'})."
     )
@@ -4618,17 +4210,27 @@ async def async_maybe_promote_to_community(
     user_id: int,
     session: Optional[Any] = None,
     force: bool = False,
+    *,
+    commit: bool = True,
 ) -> Dict[str, Any]:
     """
     Async implementation of Quality Gate for promoting backtest memories to community pool.
     """
     if session is not None:
         return await _async_maybe_promote_to_community_impl(
-            session=session, memory_id=memory_id, user_id=user_id, force=force
+            session=session,
+            memory_id=memory_id,
+            user_id=user_id,
+            force=force,
+            commit=commit,
         )
     async with get_isolated_worker_session() as worker_session:
         return await _async_maybe_promote_to_community_impl(
-            session=worker_session, memory_id=memory_id, user_id=user_id, force=force
+            session=worker_session,
+            memory_id=memory_id,
+            user_id=user_id,
+            force=force,
+            commit=commit,
         )
 
 
@@ -4648,7 +4250,7 @@ async def async_cleanup_stale_community_memories(
     """
     Async implementation of stale community memories cleanup.
     """
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timezone
     from sqlalchemy import delete
 
     async def _cleanup(sess):

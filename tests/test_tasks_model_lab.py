@@ -31,7 +31,9 @@ async def test_generate_dataset_task_success(db_session, test_user):
 
     # Adding a patch for pandas.DataFrame.to_parquet to avoid ImportError
     with (
-        patch("tasks.DatasetGenerator", new_callable=MagicMock) as MockGeneratorClass,
+        patch(
+            "bot_module.dataset_generator.DatasetGenerator", new_callable=MagicMock
+        ) as MockGeneratorClass,
         patch("pandas.DataFrame.to_parquet") as mock_to_parquet,
     ):
         # Setting up the mock for DatasetGenerator
@@ -87,8 +89,10 @@ async def test_train_model_task_success(db_session, test_user):
     await db_session.refresh(db_run)
 
     with (
-        patch("tasks.run_river_training_from_config") as mock_run_training,
-        patch("tasks.run_sklearn_training_from_config"),
+        patch(
+            "bot_module.train_offline_model.run_river_training_from_config"
+        ) as mock_run_training,
+        patch("bot_module.train_sklearn_batch.run_sklearn_training_from_config"),
         patch("pathlib.Path.exists", return_value=True),
     ):
         mock_run_training.return_value = ("/fake/model.joblib", "/fake/report.json")

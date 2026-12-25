@@ -138,7 +138,7 @@ async def test_ensure_opens_and_tracks_key(monkeypatch):
     with upatch.object(reg, "ensure_stream", AsyncMock(return_value=True)) as ens:
         assert await ctrl._ensure_private_streams() is True
         ens.assert_awaited_once()
-    assert ("bitget", "K") in ctrl._private_stream_keys
+    assert ("bitget", 4) in ctrl._private_stream_keys
 
 
 @pytest.mark.asyncio

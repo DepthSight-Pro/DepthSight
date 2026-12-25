@@ -4,6 +4,7 @@ import asyncio
 import aiohttp
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import crud, models, schemas
@@ -60,11 +61,39 @@ async def add_api_key(
     # Check if this is the first API key. Explicit query on purpose: User
     # relationships are lazy (see B1 - no selectin), so touching
     # current_user.api_keys here would raise MissingGreenlet on AsyncSession.
+    if api_key_data.exchange.lower().removesuffix("_testnet") in {"risex", "decibel"}:
+        if api_key_data.api_password not in {
+            "manual_api_wallet_no_builder_fee",
+            "manual_api_wallet_verified_builder_fee",
+        }:
+            raise HTTPException(
+                422, "Use the exchange's wallet onboarding or native API wallet import"
+            )
+        from .native_wallets import import_manual_mainnet_key, import_manual_testnet_key
+
+        import_key = (
+            import_manual_testnet_key
+            if api_key_data.exchange.endswith("_testnet")
+            else import_manual_mainnet_key
+        )
+        imported = await import_key(db, current_user, api_key_data)
+        return {"data": schemas.ApiKey.model_validate(imported)}
+    if getattr(api_key_data, "native_builder_fee_units", None) is not None:
+        raise HTTPException(
+            422,
+            "Native builder fee units are only supported by native exchange wallets",
+        )
     existing_keys = await crud.get_api_keys_for_user(db, current_user.id)
-    is_first_key = not existing_keys
+    is_first_key = not any(
+        item.exchange.removesuffix("_testnet") not in {"risex", "decibel"}
+        for item in existing_keys
+    )
 
     # Enforce admin-only access for testnet API keys
-    if api_key_data.exchange.endswith("_testnet") and getattr(current_user, "role", "") != "admin":
+    if (
+        api_key_data.exchange.endswith("_testnet")
+        and getattr(current_user, "role", "") != "admin"
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Testnet mode is only available for administrators.",
@@ -92,7 +121,7 @@ async def add_api_key(
     if is_first_key:
         await grant_achievement(db, current_user.id, "first_api_key")
 
-    # Referral bonus activation logic - only for first UNIQUE key
+    # Referral bonus activation logic - only for first UNIQUE key.
     if is_first_key and current_user.referred_by_user_id:
         logger.info(
             f"Activating referral bonuses for user {current_user.id} and referrer {current_user.referred_by_user_id}."
@@ -167,15 +196,22 @@ async def add_api_key(
                     "hyperliquid_spot",
                 ]:
                     try:
-                        hl_settings = current_exchange_settings.setdefault("hyperliquid", {})
+                        hl_settings = current_exchange_settings.setdefault(
+                            "hyperliquid", {}
+                        )
                         hl_settings["wallet_address"] = api_key_data.api_key.strip()
-                        fee_rate = getattr(api_key_data, "builder_fee_rate", None) or api_key_data.api_password
+                        fee_rate = (
+                            getattr(api_key_data, "builder_fee_rate", None)
+                            or api_key_data.api_password
+                        )
                         if fee_rate:
                             hl_settings["builder_fee_rate"] = str(fee_rate).strip()
                         config.exchange_settings = current_exchange_settings
                         await db.commit()
                     except Exception as hl_err:
-                        logger.debug(f"Failed to record hyperliquid wallet address: {hl_err}")
+                        logger.debug(
+                            f"Failed to record hyperliquid wallet address: {hl_err}"
+                        )
                 elif db_api_key.exchange in [
                     "bitget",
                     "bitget_futures",
@@ -240,6 +276,44 @@ async def delete_api_key(
     logger.info(
         f"User '{current_user.username}' (ID: {current_user.id}) attempting to delete API key ID: {key_id}"
     )
+    owner = await db.scalar(
+        select(models.TradingAccountOwner)
+        .where(
+            models.TradingAccountOwner.api_key_id == key_id,
+            models.TradingAccountOwner.user_id == current_user.id,
+        )
+        .with_for_update()
+    )
+    if owner:
+        from ..native_key_retirement import (
+            NATIVE_KEY_EXCHANGES,
+            RetirementBlocked,
+            retire_claim,
+        )
+
+        # Serialize deactivation/rotation with writes fenced on the owner row.
+        key = await db.scalar(
+            select(models.ApiKey)
+            .where(
+                models.ApiKey.id == key_id,
+                models.ApiKey.user_id == current_user.id,
+            )
+            .with_for_update()
+        )
+        if (
+            key is not None
+            and key.exchange in NATIVE_KEY_EXCHANGES
+            and owner.account_scope
+        ):
+            try:
+                await retire_claim(db, key, owner)
+            except RetirementBlocked as exc:
+                raise HTTPException(exc.status_code, str(exc)) from None
+        elif owner.state != "inactive":
+            raise HTTPException(
+                status_code=409,
+                detail="Deactivate this managed key and confirm its trading account is flat before deleting it.",
+            )
     deleted_key = await crud.delete_api_key(
         db=db, user_id=current_user.id, key_id=key_id
     )
@@ -300,6 +374,32 @@ async def update_api_key_status_active(
     logger.info(
         f"User '{current_user.username}' (ID: {current_user.id}) updating status for API key {key_id} to active={status_update.is_active}"
     )
+
+    # Connecting/validating a Mainnet key is separate from activating live use.
+    if status_update.is_active:
+        candidate = await crud.get_api_key_by_id(db, current_user.id, key_id)
+        if candidate is not None and candidate.exchange in {"risex", "decibel"}:
+            from ..native_wallet_store import WalletStore
+            from bot_module.exchanges.native.catalog import network_for
+            from bot_module.exchanges.native.runtime import (
+                native_mainnet_hub_key_allowed,
+            )
+            import time
+
+            if (
+                not native_mainnet_hub_key_allowed(candidate)
+                or candidate.status != "valid"
+                or not await WalletStore(db).linked_worker(
+                    current_user.id,
+                    key_id,
+                    network_for(candidate.exchange),
+                    int(time.time()),
+                )
+            ):
+                raise HTTPException(
+                    409,
+                    "DEX Mainnet execution is not enabled or the wallet is not verified",
+                )
 
     # 1. Update in DB
     updated_key = await crud.set_api_key_active_status(
@@ -466,6 +566,22 @@ async def test_api_key(
             status_code=status.HTTP_404_NOT_FOUND, detail="API key not found"
         )
 
+    if db_key.exchange.removesuffix("_testnet") in {"risex", "decibel"}:
+        from .native_wallets import admin_testnet, verify_native_worker_key
+
+        if db_key.exchange.endswith("_testnet"):
+            admin_testnet("testnet", current_user)
+        verified, message = await verify_native_worker_key(db, current_user.id, db_key)
+        updated_key = await crud.update_api_key_status(
+            db,
+            key_id=key_id,
+            user_id=current_user.id,
+            status="valid" if verified else "invalid",
+            status_message=message,
+        )
+        await db.commit()
+        return {"data": schemas.ApiKey.model_validate(updated_key)}
+
     # 2. Decrypt credentials
     try:
         api_key = security.decrypt_data(db_key.encrypted_api_key)
@@ -509,6 +625,7 @@ async def test_api_key(
             api_key=api_key,
             api_secret=api_secret,
             session=http_session,
+            rest_only=True,
         )
 
         # A lightweight call to check credentials. Empty balances are still a

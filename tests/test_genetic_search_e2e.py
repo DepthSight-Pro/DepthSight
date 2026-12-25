@@ -94,7 +94,9 @@ async def test_e2e_genetic_search_flow_with_db_mocked(
 
     # Removing autospec=True so that the mock does not check the constructor arguments,
     # as they are not yet updated in the code under test (tasks.py).
-    gsf_class_patcher = patch("tasks.GeneticStrategyFinder")
+    gsf_class_patcher = patch(
+        "bot_module.genetic_strategy_finder.GeneticStrategyFinder"
+    )
     data_patcher = patch(
         "tasks.download_klines", new_callable=AsyncMock, return_value=sample_klines_df
     )

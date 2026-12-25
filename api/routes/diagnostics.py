@@ -359,6 +359,48 @@ async def proxy_klines(
     Keeps /proxy/binance/klines and /proxy/bybit/klines intact for backward compat.
     """
     exchange_id = _normalize_kline_exchange(exchange)
+    if exchange_id in {"risex", "decibel"}:
+        from bot_module.exchanges.native.catalog import NativeVenueError
+        from bot_module.exchanges.native.public import INTERVAL_MS, NativePublicMarket
+
+        raw_exchange = exchange.strip().lower()
+        main_name = raw_exchange.removesuffix("_testnet")
+        if main_name.endswith("_spot") or interval not in INTERVAL_MS:
+            raise HTTPException(
+                status_code=400, detail="Unsupported native perpetual candle scope"
+            )
+        target = exchange_id + ("_testnet" if raw_exchange.endswith("_testnet") else "")
+        public = NativePublicMarket(target)
+        try:
+            return await public.fetch_ohlcv(
+                symbol,
+                interval,
+                since=startTime,
+                limit=limit,
+                params={"endTime": endTime},
+            )
+        except (NativeVenueError, KeyError, TypeError, ValueError) as exc:
+            logger.warning(
+                "Native %s candle request rejected: %s: %s",
+                target,
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=502, detail=f"{target} candles unavailable"
+            ) from exc
+        except Exception as exc:
+            logger.warning(
+                "Native %s candle source unavailable: %s: %s",
+                target,
+                type(exc).__name__,
+                exc,
+            )
+            raise HTTPException(
+                status_code=502, detail=f"{target} candles unavailable"
+            ) from exc
+        finally:
+            await public.close()
     if exchange_id not in SUPPORTED_KLINE_EXCHANGES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -450,6 +492,55 @@ async def proxy_klines(
     return rows
 
 
+@diagnostics_router.get("/proxy/native/perp-marks")
+async def proxy_native_perp_marks(
+    exchange: str,
+    symbols: str,
+    current_user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Authenticated coalesced mark stream; upstream Geomi tokens never leave server."""
+    import json
+    import re
+
+    from starlette.responses import StreamingResponse
+    from bot_module.exchanges.native.catalog import NativeVenueError
+    from bot_module.exchanges.native.mark_bus import bus_for
+
+    if len(symbols) > 4096:
+        raise HTTPException(status_code=400, detail="Native market list too long")
+    requested = {item.strip().upper() for item in symbols.split(",") if item.strip()}
+    if not 1 <= len(requested) <= 80 or any(
+        not re.fullmatch(r"[A-Z0-9][A-Z0-9_.-]{0,44}", sym) for sym in requested
+    ):
+        raise HTTPException(
+            status_code=400, detail="Invalid native perpetual market list"
+        )
+    try:
+        bus = bus_for(exchange)
+    except NativeVenueError as exc:
+        raise HTTPException(
+            status_code=400, detail="Unsupported native perpetual network"
+        ) from exc
+
+    # Authentication and the endpoint share this session. The stream may run
+    # for hours and never reads the database itself.
+    await db.close()
+
+    async def messages():
+        async for batch in bus.listen(requested):
+            yield (
+                json.dumps({"exchange": bus.exchange_id, "marks": list(batch.values())})
+                + "\n"
+            )
+
+    return StreamingResponse(
+        messages(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
 # --- Funding proxy cache: {cache_key: (cached_at_epoch, payload)} ---
 _FUNDING_CACHE: Dict[str, Any] = {}
 _FUNDING_CACHE_TTL_SECONDS = 60.0
@@ -465,25 +556,44 @@ async def proxy_funding(
     exchange: str = "binance",
     current_user: models.User = Depends(get_current_user),
 ):
-    """Unified multi-exchange funding proxy (public market data, no API keys).
-
-    Uses ccxt ``fetch_funding_rate`` and normalizes to:
-    ``{exchange, symbol, funding_rate, predicted_rate, next_funding_time_ms,
-    interval_hours}``. Results are cached for 60s (funding barely moves).
-    """
+    """Read-only funding quote. Native Geomi credentials stay on the server."""
     response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    exchange_id = _normalize_kline_exchange(exchange)
-    if exchange_id not in SUPPORTED_KLINE_EXCHANGES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unsupported exchange '{exchange}'. "
-            f"Supported: {sorted(SUPPORTED_KLINE_EXCHANGES)}",
-        )
+    raw_exchange = exchange.strip().lower()
+    exchange_id = _normalize_kline_exchange(raw_exchange)
     symbol_upper = (symbol or "").strip().upper()
     if not symbol_upper:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Query param 'symbol' is required (e.g. ZECUSDT).",
+        )
+
+    if exchange_id in {"risex", "decibel"}:
+        from bot_module.exchanges.native.catalog import (
+            NativeReadUnavailable,
+            NativeVenueError,
+        )
+        from bot_module.exchanges.native.funding import (
+            FundingMarketNotFound,
+            native_funding,
+        )
+
+        try:
+            # Unlike CCXT normalization, never strip the native network.
+            return await native_funding(raw_exchange, symbol_upper)
+        except FundingMarketNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except NativeReadUnavailable as exc:
+            raise HTTPException(
+                status_code=502, detail="Native funding data is unavailable"
+            ) from exc
+        except NativeVenueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if exchange_id not in SUPPORTED_KLINE_EXCHANGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported exchange '{exchange}'. "
+            f"Supported: {sorted(SUPPORTED_KLINE_EXCHANGES)}",
         )
 
     cache_key = f"{exchange_id}:{symbol_upper}"

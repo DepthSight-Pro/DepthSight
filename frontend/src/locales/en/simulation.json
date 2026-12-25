@@ -1,5 +1,6 @@
 {
 	"simulator_tab": "Simulator",
+	"downloadQueued": "History download queued as {{taskId}}. It will be available after the archive update is published.",
 	"simulationConfig": "Simulation Config",
 	"strategy": "Strategy",
 	"uploadJson": "Upload JSON",

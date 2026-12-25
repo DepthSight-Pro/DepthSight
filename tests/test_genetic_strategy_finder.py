@@ -2,6 +2,7 @@
 import pytest
 import json
 import os
+from itertools import chain, repeat
 from unittest.mock import patch, MagicMock
 import pandas as pd
 from bot_module.genetic_strategy_finder import GeneticStrategyFinder, GENE_POOL
@@ -104,6 +105,23 @@ def test_crossover_swaps_nodes(gsf_instance):
 
     assert _is_valid_node(child1["entryConditions"])
     assert _is_valid_node(child2["entryConditions"])
+
+
+def test_percent_seed_mutation_preserves_values_without_percent_gene_ranges(
+    gsf_instance,
+):
+    params = {
+        "sl_type": "percent_from_price",
+        "sl_value": 0.25,
+        "tp_type": "percent_from_price",
+        "tp_value": 0.8,
+    }
+    individual = {"initialization": {"params": dict(params)}}
+    # Leave the SL/TP types intact, then select both value mutations.
+    choices = chain([1.0, 1.0, 0.0, 0.0], repeat(1.0))
+    with patch("bot_module.genetic_strategy_finder.random.random", side_effect=choices):
+        gsf_instance._mutate_individual(individual, ind_pb=1)
+    assert individual["initialization"]["params"] == params
 
 
 def test_mutation_changes_individual(gsf_instance):

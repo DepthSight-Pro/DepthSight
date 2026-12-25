@@ -1,0 +1,8 @@
+# Only applied by the AWS Hub installer after installing the host firewall.
+services:
+  postgres:
+    ports:
+      - "${HUB_WORKER_PRIVATE_IP:?Set the Hub private IPv4}:5432:5432"
+  redis:
+    ports:
+      - "${HUB_WORKER_PRIVATE_IP:?Set the Hub private IPv4}:6379:6379"

@@ -139,9 +139,9 @@ BINANCE_SPOT_MAINNET_USER_DATA_WS_URL = "wss://stream.binance.com:9443/ws"
 # --- ADDED: Explicit Mainnet Market Data WS URL for Spot ---
 BINANCE_SPOT_MAINNET_MARKET_DATA_WS_URL = "wss://stream.binance.com:9443/ws"
 BINANCE_FUTURES_USDTM_MAINNET_API_URL = "https://fapi.binance.com"
-BINANCE_FUTURES_USDTM_MAINNET_USER_DATA_WS_URL = "wss://fstream.binance.com/ws"
+BINANCE_FUTURES_USDTM_MAINNET_USER_DATA_WS_URL = "wss://fstream.binance.com/private/ws"
 # --- ADDED: Explicit Mainnet Market Data WS URL for USDT-M Futures ---
-BINANCE_FUTURES_USDTM_MAINNET_MARKET_DATA_WS_URL = "wss://fstream.binance.com/ws"
+BINANCE_FUTURES_USDTM_MAINNET_MARKET_DATA_WS_URL = "wss://fstream.binance.com/market/ws"
 
 BINANCE_SPOT_TESTNET_API_URL = "https://testnet.binance.vision"
 BINANCE_SPOT_TESTNET_USER_DATA_WS_URL = "wss://stream.testnet.binance.vision/ws"
@@ -475,6 +475,21 @@ _enable_screener_env = os.environ.get(
 )
 ENABLE_MAIN_APP_WS = str(_enable_screener_env).strip().lower() in ("true", "1", "yes")
 ENABLE_SCREENER_AUTO_CONNECT = ENABLE_MAIN_APP_WS
+SCREENER_BACKGROUND_ENABLED = (
+    os.getenv("SCREENER_BACKGROUND_ENABLED", "true").lower() == "true"
+)
+CCXT_SHARED_PUBLIC_MARKETS = (
+    os.getenv("CCXT_SHARED_PUBLIC_MARKETS", "false").lower() == "true"
+)
+CCXT_PUBLIC_MARKET_TTL_SECONDS = max(
+    60, int(os.getenv("CCXT_PUBLIC_MARKET_TTL_SECONDS", "3600"))
+)
+LAZY_TRADING_CONTROLLERS = (
+    os.getenv("LAZY_TRADING_CONTROLLERS", "false").lower() == "true"
+)
+TRADING_CONTROLLER_IDLE_SECONDS = max(
+    60, int(os.getenv("TRADING_CONTROLLER_IDLE_SECONDS", "900"))
+)
 
 # Static list of symbols for "STATIC_LIST" mode
 # Format: list of strings, e.g., ["BTCUSDT", "ETHUSDT"]

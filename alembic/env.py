@@ -17,6 +17,7 @@ from api.models import (
 )
 from api.database import (
     DATABASE_URL,
+    POSTGRES_SCHEMA_INIT_LOCK,
 )
 
 
@@ -81,6 +82,8 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                connection.execute(POSTGRES_SCHEMA_INIT_LOCK)
             context.run_migrations()
 
 

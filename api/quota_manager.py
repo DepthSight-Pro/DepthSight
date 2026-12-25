@@ -49,6 +49,49 @@ class QuotaManager:
         # This return will trigger only if _check_standard_quotas returned False (limit exceeded)
         return False
 
+    async def consume_isolated(self, feature: str, task_id: str) -> bool:
+        """Count a job once even when committing the claim or returning its reply fails."""
+        periods = []
+        defined = False
+        for period in ("day", "week", "month"):
+            setting = f"{feature}_per_{period}"
+            limit = self.plan["quotas"].get(setting)
+            if limit is None:
+                continue
+            defined = True
+            if limit == 0:
+                return False
+            if limit > 0:
+                key, ttl = self._get_redis_key_and_ttl(setting, period)
+                periods.append((key, max(1, ttl), limit))
+        if not defined:
+            # The caller commits bonus consumption with the claim under its job lock.
+            await crud.get_and_consume_bonus(self.db, self.user.id, feature)
+        if not periods:
+            return True
+        keys, ttls, limits = zip(*periods)
+        marker = f"usage:{self.user.id}:isolated:{feature}:{task_id}"
+        return bool(
+            await self.redis.eval(
+                """
+            if redis.call('EXISTS', KEYS[1]) == 1 then return 1 end
+            for i = 2, #KEYS do
+                if tonumber(redis.call('GET', KEYS[i]) or '0') >= tonumber(ARGV[i]) then return 0 end
+            end
+            if redis.call('INCR', KEYS[2]) == 1 then
+                redis.call('EXPIRE', KEYS[2], ARGV[1])
+            end
+            redis.call('SET', KEYS[1], '1', 'EX', 172800)
+            return 1
+            """,
+                1 + len(keys),
+                marker,
+                *keys,
+                ttls[0],
+                *limits,
+            )
+        )
+
     async def _check_standard_quotas(self, feature: str) -> Optional[bool]:
         """
         Checks and consumes standard quotas in Redis.

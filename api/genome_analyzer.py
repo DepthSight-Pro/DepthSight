@@ -212,12 +212,12 @@ class GenomeAnalyzer:
                 metadata_json=context,  # Use the new attribute name
                 first_discovered_by=user_id,
             )
-            self.db.add(gene)
             try:
-                await self.db.flush()
+                async with self.db.begin_nested():
+                    self.db.add(gene)
+                    await self.db.flush()
             except IntegrityError:
-                # Race condition - gene was created by another request
-                await self.db.rollback()
+                # Race condition - gene was created by another request.
                 result = await self.db.execute(
                     select(models.Gene).where(models.Gene.id == gene_id)
                 )
@@ -236,16 +236,20 @@ class GenomeAnalyzer:
                 source_strategy_id=strategy_id,
                 source_type=source_type,
             )
-            self.db.add(user_gene)
-            await self.db.flush()
+            async with self.db.begin_nested():
+                self.db.add(user_gene)
+                await self.db.flush()
             return user_gene
         except IntegrityError:
-            # User already has this gene
-            await self.db.rollback()
+            # User already has this gene.
             return None
 
     async def analyze_backtest(
-        self, backtest_run: models.BacktestRun, source_type: str = "manual"
+        self,
+        backtest_run: models.BacktestRun,
+        source_type: str = "manual",
+        *,
+        commit: bool = True,
     ) -> List[models.UserGene]:
         """
         Analyze completed backtest and discover genes from winning foundation combinations.
@@ -305,7 +309,7 @@ class GenomeAnalyzer:
                     newly_unlocked.append(user_gene)
 
         # Commit all changes
-        if newly_unlocked:
+        if newly_unlocked and commit:
             await self.db.commit()
 
         return newly_unlocked

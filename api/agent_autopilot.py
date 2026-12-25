@@ -8,17 +8,27 @@ import os
 import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any
+from uuid import uuid4
 from fastapi import WebSocket
 
 from api.database import async_session_factory
 from api import crud, models, schemas, ai_assistant
 from api.ai_assistant import _generate_json_response
+from infra.compute_context import cloud_task_id
+from infra.research_context import active_ai
 from bot_module.telemetry_formatter import (
     extract_rejection_telemetry,
     format_event_log_markdown,
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def finish_autopilot_update(coro):
+    if cloud_task_id.get():
+        await coro
+    else:
+        asyncio.create_task(coro)
 
 
 def clean_double_newlines(text: str) -> str:
@@ -202,6 +212,10 @@ def _extract_config(content: str) -> Optional[Dict[str, Any]]:
 async def tag_strategy_insight(
     strategy_json: dict, pnl: float, win_rate: float, trades: int, user_id: int
 ) -> dict:
+    if access := active_ai():
+        return await access.call(
+            "tag", strategy=strategy_json, pnl=pnl, win_rate=win_rate, trades=trades
+        )
     # Extract structural blocks for LLM prompt context
     filters = [
         f.get("type") for f in strategy_json.get("filters", {}).get("children", [])
@@ -282,8 +296,12 @@ async def tag_strategy_insight(
         }
 
 
-async def run_rule_synthesis(user_id: int, strategy_type: str):
-    async with async_session_factory() as db:
+async def run_rule_synthesis(user_id: int, strategy_type: str, *, transaction=None):
+    from contextlib import nullcontext
+
+    async with (
+        nullcontext(transaction) if transaction is not None else async_session_factory()
+    ) as db:
         memories = await crud.search_agent_memories(
             db,
             user_id=user_id,
@@ -370,23 +388,34 @@ async def run_rule_synthesis(user_id: int, strategy_type: str):
                         validated_count=1,
                     ),
                 )
-                await db.commit()
+                if transaction is None:
+                    await db.commit()
                 logger.info(
                     f"Synthesized new agent rule for {strategy_type}: '{rule_content}'"
                 )
         except Exception as e:
+            if transaction is not None:
+                raise
             logger.error(f"Rule synthesis failed: {e}")
 
 
 async def evaluate_rule_lifecycle(
-    user_id: int, strategy_json: dict, pnl: float, strategy_type: str
+    user_id: int,
+    strategy_json: dict,
+    pnl: float,
+    strategy_type: str,
+    *,
+    transaction=None,
 ):
     """Reinforces successful rules and deprecates rules that lead to failures."""
     from api.ai_assistant import _generate_json_response
+    from contextlib import nullcontext
 
     outcome = "success" if pnl > 0.0 else "failure"
 
-    async with async_session_factory() as db:
+    async with (
+        nullcontext(transaction) if transaction is not None else async_session_factory()
+    ) as db:
         rules = await crud.search_agent_memories(
             db,
             user_id=user_id,
@@ -448,8 +477,11 @@ async def evaluate_rule_lifecycle(
                             )
                             rule.expires_at = datetime.now(timezone.utc)
 
-            await db.commit()
+            if transaction is None:
+                await db.commit()
         except Exception as e:
+            if transaction is not None:
+                raise
             logger.error(f"Failed to evaluate rule lifecycle: {e}")
 
 
@@ -472,6 +504,16 @@ async def run_memory_researcher_agent(
     storage_range_info: str = "",
 ) -> str:
     """Queries the database for user memories and synthesizes a concise trading summary."""
+    if access := active_ai():
+        reply = await access.call(
+            "memory-research",
+            symbol=symbol,
+            prompt=user_prompt,
+            storage_range_info=storage_range_info,
+        )
+        for event in reply["events"]:
+            await websocket.send_json(event)
+        return reply["text"]
     from api import crud, models
     from api.database import async_session_factory
     from api.ai_assistant import _generate_text_response
@@ -745,6 +787,23 @@ async def run_strategy_advisor_agent(
     current_telemetry: Optional[dict] = None,
 ) -> str:
     """Compares the last run's configuration and results with the best configuration and historical rules, then writes concrete recommendations."""
+    if access := active_ai():
+        reply = await access.call(
+            "advisor",
+            symbol=symbol,
+            initial_memory_rules=initial_memory_rules,
+            current_config=current_config,
+            current_pnl=current_pnl,
+            current_trades=current_trades,
+            best_config=best_config,
+            best_pnl=best_pnl,
+            best_trades=best_trades,
+            storage_range_info=storage_range_info,
+            current_telemetry=current_telemetry,
+        )
+        for event in reply["events"]:
+            await websocket.send_json(event)
+        return reply["text"]
     from api.ai_assistant import (
         _get_active_ai_provider,
         _generate_json_response,
@@ -1127,6 +1186,7 @@ async def run_autopilot_loop(
     end_date: str | None = None,
 ):
     """Runs the self-correcting Autopilot loop: Generate -> Backtest -> Learn -> Repeat."""
+    access = active_ai()
     until_profitable = False
     if isinstance(max_iterations, str) and max_iterations == "until_profitable":
         until_profitable = True
@@ -1147,11 +1207,16 @@ async def run_autopilot_loop(
         from api.mcp.tools import get_storage_symbols_info
         from api.redis_client import get_redis_client
 
-        try:
-            redis_client = await get_redis_client()
-        except Exception:
-            redis_client = None
-        storage_data = await get_storage_symbols_info(redis_client)
+        if access:
+            from bot_module.cloud_history import cloud_history_catalog
+
+            storage_data = await asyncio.to_thread(cloud_history_catalog)
+        else:
+            try:
+                redis_client = await get_redis_client()
+            except Exception:
+                redis_client = None
+            storage_data = await get_storage_symbols_info(redis_client)
     except Exception as e:
         logger.warning(f"Failed to query storage info for autopilot: {e}")
 
@@ -1304,8 +1369,11 @@ async def run_autopilot_loop(
 
     for i in range(1, iterations_limit + 1):
         # Get user configuration
-        async with async_session_factory() as db:
-            user = await crud.get_user_by_id(db, user_id=user_id)
+        if access:
+            user = access.user
+        else:
+            async with async_session_factory() as db:
+                user = await crud.get_user_by_id(db, user_id=user_id)
 
         await websocket.send_json(
             {
@@ -1469,6 +1537,11 @@ async def run_autopilot_loop(
             else:
                 end_date = default_end_date
 
+            if access:
+                # The scoped trial must retain the owner's exact admitted window.
+                start_date = user_specified_start or start_date
+                end_date = user_specified_end or end_date
+
             timeframe = (
                 strategy_json.get("timeframe") or cfg_data.get("timeframe") or "15m"
             )
@@ -1543,18 +1616,42 @@ async def run_autopilot_loop(
         }
 
         try:
-            # Dispatch the task to Celery
-            celery_task = celery_app.send_task(
-                "run_backtest_task",
-                args=[backtest_payload, user_id],
-                priority=9,
-            )
+            if access:
+                from infra.research_worker import backtest
 
-            # Wait for task completion
-            while not celery_task.ready():
-                await asyncio.sleep(0.5)
+                admitted = await asyncio.to_thread(
+                    access.job.client.call,
+                    "trial",
+                    meta={"iteration": i, "params": backtest_payload},
+                )
+                task_result = await backtest(access.job, trial=i, admitted=admitted)
+                access.job.trials[str(i)] = task_result
+            elif cloud_task_id.get():
+                from infra.compute_worker import Progress
+                from tasks import _async_backtest_logic
 
-            task_result = celery_task.result
+                trial_id = uuid4().hex
+                async with async_session_factory() as db:
+                    await crud.create_task(
+                        db, user_id, trial_id, "backtest", backtest_payload
+                    )
+                    await db.commit()
+                task_result = await _async_backtest_logic(
+                    Progress(trial_id, celery_app.backend),
+                    trial_id,
+                    backtest_payload,
+                    user_id,
+                    cloud_job=True,
+                )
+            else:
+                celery_task = celery_app.send_task(
+                    "run_backtest_task",
+                    args=[backtest_payload, user_id],
+                    priority=9,
+                )
+                while not celery_task.ready():
+                    await asyncio.sleep(0.5)
+                task_result = celery_task.result
             if isinstance(task_result, Exception):
                 raise task_result
             if not task_result or resolved_symbol not in task_result:
@@ -1653,66 +1750,85 @@ async def run_autopilot_loop(
             config_str = json.dumps(strategy_json)
             config_hash = hashlib.sha256(config_str.encode("utf-8")).hexdigest()
 
-            saved_memory_id = None
-            async with async_session_factory() as db:
-                saved_memory = await crud.create_agent_memory(
-                    db,
-                    user_id=user_id,
-                    memory_data=schemas.AgentMemoryCreate(
-                        memory_type="strategy_insight",
-                        content=content,
-                        relevance_score=1.0,
-                        expires_at=datetime.now(timezone.utc) + timedelta(days=90),
-                        tags=tag_data.get("tags", []),
-                        symbol=resolved_symbol,
-                        strategy_type=tag_data.get("strategy_type", "breakout"),
-                        outcome="success",
-                        confidence=tag_data.get("confidence", 1.0),
-                        validated_count=1,
-                        config_hash=config_hash,
-                    ),
+            record = schemas.AgentMemoryCreate(
+                memory_type="strategy_insight",
+                content=content,
+                relevance_score=1.0,
+                expires_at=datetime.now(timezone.utc) + timedelta(days=90),
+                tags=tag_data.get("tags", []),
+                symbol=resolved_symbol,
+                strategy_type=tag_data.get("strategy_type", "breakout"),
+                outcome="success",
+                confidence=tag_data.get("confidence", 1.0),
+                validated_count=1,
+                config_hash=config_hash,
+            )
+            if access:
+                await access.call(
+                    "memory-write",
+                    iteration=i,
+                    kind="strategy_insight",
+                    record=record.model_dump(mode="json"),
                 )
-                await db.commit()
-                saved_memory_id = saved_memory.id
+                await access.call(
+                    "rules",
+                    iteration=i,
+                    strategy_type=record.strategy_type,
+                    evaluation=[strategy_json, total_pnl],
+                )
+            else:
+                saved_memory_id = None
+                async with async_session_factory() as db:
+                    saved_memory = await crud.create_agent_memory(
+                        db,
+                        user_id=user_id,
+                        memory_data=record,
+                    )
+                    await db.commit()
+                    saved_memory_id = saved_memory.id
 
-                # Trigger community promotion if user opted in
-                user_obj = await db.get(models.User, user_id)
-                if user_obj and getattr(user_obj, "share_community_memories", False):
-                    try:
-                        from tasks import maybe_promote_to_community
-
-                        maybe_promote_to_community.delay(
-                            memory_id=saved_memory_id, user_id=user_id
-                        )
-                    except Exception as prom_err:
-                        logger.debug(
-                            f"Failed to queue Celery community promotion, running async direct: {prom_err}"
-                        )
+                    # Trigger community promotion if user opted in
+                    user_obj = await db.get(models.User, user_id)
+                    if user_obj and getattr(
+                        user_obj, "share_community_memories", False
+                    ):
                         try:
-                            from tasks import async_maybe_promote_to_community
+                            from tasks import maybe_promote_to_community
 
-                            asyncio.create_task(
-                                async_maybe_promote_to_community(
-                                    memory_id=saved_memory_id, user_id=user_id
-                                )
+                            maybe_promote_to_community.delay(
+                                memory_id=saved_memory_id, user_id=user_id
                             )
-                        except Exception as direct_err:
+                        except Exception as prom_err:
                             logger.debug(
-                                f"Direct community promotion failed: {direct_err}"
+                                f"Failed to queue Celery community promotion, running async direct: {prom_err}"
                             )
+                            try:
+                                from tasks import async_maybe_promote_to_community
 
-            # Trigger rule synthesis check in background
-            asyncio.create_task(
-                run_rule_synthesis(user_id, tag_data.get("strategy_type", "breakout"))
-            )
-            asyncio.create_task(
-                evaluate_rule_lifecycle(
-                    user_id,
-                    strategy_json,
-                    total_pnl,
-                    tag_data.get("strategy_type", "breakout"),
+                                await finish_autopilot_update(
+                                    async_maybe_promote_to_community(
+                                        memory_id=saved_memory_id, user_id=user_id
+                                    )
+                                )
+                            except Exception as direct_err:
+                                logger.debug(
+                                    f"Direct community promotion failed: {direct_err}"
+                                )
+
+                # Trigger rule synthesis check in background
+                await finish_autopilot_update(
+                    run_rule_synthesis(
+                        user_id, tag_data.get("strategy_type", "breakout")
+                    )
                 )
-            )
+                await finish_autopilot_update(
+                    evaluate_rule_lifecycle(
+                        user_id,
+                        strategy_json,
+                        total_pnl,
+                        tag_data.get("strategy_type", "breakout"),
+                    )
+                )
 
             if until_profitable:
                 # Stop immediately and report success
@@ -1722,6 +1838,7 @@ async def run_autopilot_loop(
                         "status": "success",
                         "message": f"Profitable strategy found in Variant {chr(64 + i)} (PnL: {total_pnl:.2f}%). Stopping as requested.",
                         "strategy_json": strategy_json,
+                        "iteration": i,
                         "kpis": {
                             "pnl": total_pnl,
                             "win_rate": win_rate,
@@ -1771,38 +1888,55 @@ async def run_autopilot_loop(
             config_str = json.dumps(strategy_json)
             config_hash = hashlib.sha256(config_str.encode("utf-8")).hexdigest()
 
-            async with async_session_factory() as db:
-                await crud.create_agent_memory(
-                    db,
-                    user_id=user_id,
-                    memory_data=schemas.AgentMemoryCreate(
-                        memory_type="strategy_insight",
-                        content=insight,
-                        relevance_score=0.8,
-                        expires_at=datetime.now(timezone.utc) + timedelta(days=30),
-                        tags=tag_data.get("tags", []),
-                        symbol=resolved_symbol,
-                        strategy_type=tag_data.get("strategy_type", "breakout"),
-                        outcome="failure",
-                        confidence=tag_data.get("confidence", 0.8),
-                        validated_count=1,
-                        config_hash=config_hash,
-                    ),
+            record = schemas.AgentMemoryCreate(
+                memory_type="strategy_insight",
+                content=insight,
+                relevance_score=0.8,
+                expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+                tags=tag_data.get("tags", []),
+                symbol=resolved_symbol,
+                strategy_type=tag_data.get("strategy_type", "breakout"),
+                outcome="failure",
+                confidence=tag_data.get("confidence", 0.8),
+                validated_count=1,
+                config_hash=config_hash,
+            )
+            if access:
+                await access.call(
+                    "memory-write",
+                    iteration=i,
+                    kind="strategy_insight",
+                    record=record.model_dump(mode="json"),
                 )
-                await db.commit()
+                await access.call(
+                    "rules",
+                    iteration=i,
+                    strategy_type=record.strategy_type,
+                    evaluation=[strategy_json, total_pnl],
+                )
+            else:
+                async with async_session_factory() as db:
+                    await crud.create_agent_memory(
+                        db,
+                        user_id=user_id,
+                        memory_data=record,
+                    )
+                    await db.commit()
 
-            # Trigger rule synthesis check in background
-            asyncio.create_task(
-                run_rule_synthesis(user_id, tag_data.get("strategy_type", "breakout"))
-            )
-            asyncio.create_task(
-                evaluate_rule_lifecycle(
-                    user_id,
-                    strategy_json,
-                    total_pnl,
-                    tag_data.get("strategy_type", "breakout"),
+                # Trigger rule synthesis check in background
+                await finish_autopilot_update(
+                    run_rule_synthesis(
+                        user_id, tag_data.get("strategy_type", "breakout")
+                    )
                 )
-            )
+                await finish_autopilot_update(
+                    evaluate_rule_lifecycle(
+                        user_id,
+                        strategy_json,
+                        total_pnl,
+                        tag_data.get("strategy_type", "breakout"),
+                    )
+                )
 
             feedback_msg = (
                 f"Variant {chr(64 + i)} failed backtest with PnL: {total_pnl:.2f}%, winrate: {win_rate:.1f}%, trades: {trades_count}, max drawdown: {max_dd:.1f}%.\n"
@@ -1891,25 +2025,34 @@ async def run_autopilot_loop(
 
         best_max_dd = best_kpis.get("max_dd", best_kpis.get("max_drawdown", 0.0))
 
-        async with async_session_factory() as db:
-            await crud.create_agent_memory(
-                db,
-                user_id=user_id,
-                memory_data=schemas.AgentMemoryCreate(
-                    memory_type="optimization",
-                    content=f"Best optimized strategy '{best_name}' on {resolved_symbol} ({best_strategy.get('timeframe', '15m')}): PnL={best_pnl:.2f}%, WR={best_kpis.get('win_rate', 0.0):.1f}%, DD={best_max_dd:.1f}%, Score={best_score:.2f}. Config: {best_strategy}",
-                    relevance_score=0.95,
-                    expires_at=datetime.now(timezone.utc) + timedelta(days=60),
-                    tags=tag_data.get("tags", []),
-                    symbol=resolved_symbol,
-                    strategy_type=tag_data.get("strategy_type", "breakout"),
-                    outcome="success" if best_pnl > 0.0 else "failure",
-                    confidence=tag_data.get("confidence", 0.95),
-                    validated_count=1,
-                    config_hash=config_hash,
-                ),
+        record = schemas.AgentMemoryCreate(
+            memory_type="optimization",
+            content=f"Best optimized strategy '{best_name}' on {resolved_symbol} ({best_strategy.get('timeframe', '15m')}): PnL={best_pnl:.2f}%, WR={best_kpis.get('win_rate', 0.0):.1f}%, DD={best_max_dd:.1f}%, Score={best_score:.2f}. Config: {best_strategy}",
+            relevance_score=0.95,
+            expires_at=datetime.now(timezone.utc) + timedelta(days=60),
+            tags=tag_data.get("tags", []),
+            symbol=resolved_symbol,
+            strategy_type=tag_data.get("strategy_type", "breakout"),
+            outcome="success" if best_pnl > 0.0 else "failure",
+            confidence=tag_data.get("confidence", 0.95),
+            validated_count=1,
+            config_hash=config_hash,
+        )
+        if access:
+            await access.call(
+                "memory-write",
+                iteration=best_iteration,
+                kind="optimization",
+                record=record.model_dump(mode="json"),
             )
-            await db.commit()
+        else:
+            async with async_session_factory() as db:
+                await crud.create_agent_memory(
+                    db,
+                    user_id=user_id,
+                    memory_data=record,
+                )
+                await db.commit()
 
         status_event = "success" if best_pnl > 0.0 else "partial_success"
         message_event = (
@@ -1926,5 +2069,13 @@ async def run_autopilot_loop(
                 "strategy_json": best_strategy,
                 "kpis": best_kpis,
                 "iteration": best_iteration,
+            }
+        )
+    elif access:
+        await websocket.send_json(
+            {
+                "event": "autopilot_status",
+                "status": "error",
+                "message": "No strategy trial completed successfully.",
             }
         )

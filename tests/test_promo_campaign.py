@@ -1750,7 +1750,9 @@ async def test_promo_claims_export_admin(
         f"/api/hub/promo/admin/claims/export?campaign_id={sample_campaign.id}"
     )
     assert res_legacy.status_code == 307
-    assert "/api/v1/hub/promo/admin/claims/export" in res_legacy.headers.get("location", "")
+    assert "/api/v1/hub/promo/admin/claims/export" in res_legacy.headers.get(
+        "location", ""
+    )
 
     # 3. Export specific quest_type
     res_q0 = await admin_client.get(
@@ -1805,12 +1807,16 @@ async def test_delete_promo_campaign_admin(
 
     # Verify campaign and claims are removed from DB
     res_camp = await db_session.execute(
-        select(models.PromoCampaign).where(models.PromoCampaign.id == sample_campaign.id)
+        select(models.PromoCampaign).where(
+            models.PromoCampaign.id == sample_campaign.id
+        )
     )
     assert res_camp.scalars().first() is None
 
     res_claim = await db_session.execute(
-        select(models.PromoClaim).where(models.PromoClaim.campaign_id == sample_campaign.id)
+        select(models.PromoClaim).where(
+            models.PromoClaim.campaign_id == sample_campaign.id
+        )
     )
     assert res_claim.scalars().first() is None
 
@@ -2074,8 +2080,12 @@ async def test_non_node_quests_volume_deduction_on_claim(
     res_after = await client.get("/api/v1/hub/promo/status")
     assert res_after.status_code == 200
     data_after = res_after.json()
-    q_genesis_after = next(q for q in data_after["quests"] if q["questType"] == "telemetry_pass")
-    q_core_after = next(q for q in data_after["quests"] if q["questType"] == "api_volume")
+    q_genesis_after = next(
+        q for q in data_after["quests"] if q["questType"] == "telemetry_pass"
+    )
+    q_core_after = next(
+        q for q in data_after["quests"] if q["questType"] == "api_volume"
+    )
 
     assert q_genesis_after["isClaimed"] is True
     assert q_genesis_after["requirements"]["totalVolume"] == 5000.0
@@ -2113,7 +2123,9 @@ async def test_non_node_quests_volume_deduction_on_claim(
 
     # Core Pass now has 30355.83 - 5000 = 25355.83 >= 25000!
     res_boosted = await client.get("/api/v1/hub/promo/status")
-    q_core_boosted = next(q for q in res_boosted.json()["quests"] if q["questType"] == "api_volume")
+    q_core_boosted = next(
+        q for q in res_boosted.json()["quests"] if q["questType"] == "api_volume"
+    )
     assert round(q_core_boosted["requirements"]["totalVolume"], 2) == 25355.83
     assert q_core_boosted["allRequirementsMet"] is True
 
@@ -2126,7 +2138,8 @@ async def test_non_node_quests_volume_deduction_on_claim(
 
     # Both now claimed, Core stops at 25000
     res_final = await client.get("/api/v1/hub/promo/status")
-    q_core_final = next(q for q in res_final.json()["quests"] if q["questType"] == "api_volume")
+    q_core_final = next(
+        q for q in res_final.json()["quests"] if q["questType"] == "api_volume"
+    )
     assert q_core_final["isClaimed"] is True
     assert q_core_final["requirements"]["totalVolume"] == 25000.0
-

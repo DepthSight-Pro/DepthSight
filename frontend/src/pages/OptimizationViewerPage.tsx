@@ -28,19 +28,9 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
 import { useOptimizationRun, useRunBacktest } from "@/lib/api";
+import { readOptimizationResults } from "@/lib/optimizationResults";
 import { useStrategyEditorStore } from "@/stores/strategyEditorStore";
-import type { OptimizationResultsData } from "@/types/api";
 import NotFound from "./NotFound";
-
-function isOptimizationResults(
-	results: unknown,
-): results is OptimizationResultsData {
-	return !!(
-		results &&
-		typeof results === "object" &&
-		("best_trial" in results || "trials" in results)
-	);
-}
 
 const OptimizationViewerPage = () => {
 	const { runId } = useParams<{ runId: string }>();
@@ -48,6 +38,9 @@ const OptimizationViewerPage = () => {
 	const navigate = useNavigate();
 	const { toast } = useToast();
 	const { data: run, isLoading, isError, error } = useOptimizationRun(runId!);
+	const optimizationResults = readOptimizationResults(run?.results);
+	const hasLegacyActions = run?.results &&
+		("best_trial" in run.results || "trials" in run.results);
 
 	const { mutate: launchBacktest, isPending: isBacktesting } = useRunBacktest();
 	const loadDiscoveredStrategy = useStrategyEditorStore(
@@ -55,7 +48,7 @@ const OptimizationViewerPage = () => {
 	);
 
 	const handleBacktestBestParams = () => {
-		if (!run || !isOptimizationResults(run.results)) {
+		if (!run || !optimizationResults) {
 			toast({
 				variant: "destructive",
 				title: t("common:errorTitle"),
@@ -63,7 +56,7 @@ const OptimizationViewerPage = () => {
 			});
 			return;
 		}
-		const bestParams = run.results.best_params;
+		const bestParams = optimizationResults.best_params;
 
 		if (!bestParams || !run?.request_params) {
 			toast({
@@ -100,7 +93,7 @@ const OptimizationViewerPage = () => {
 	};
 
 	const handleLoadBestInEditor = () => {
-		if (!run || !isOptimizationResults(run.results)) {
+		if (!run || !optimizationResults) {
 			toast({
 				variant: "destructive",
 				title: t("common:errorTitle"),
@@ -108,7 +101,7 @@ const OptimizationViewerPage = () => {
 			});
 			return;
 		}
-		const bestParams = run.results.best_params;
+		const bestParams = optimizationResults.best_params;
 
 		if (
 			bestParams &&
@@ -176,9 +169,6 @@ const OptimizationViewerPage = () => {
 		return <NotFound />; // NotFound page should also be internationalized later
 	}
 
-	const optimizationResults = isOptimizationResults(run.results)
-		? run.results
-		: null;
 	const pageTitle = t("optimizationViewer.pageTitle", {
 		name: run.request_params?.strategy_name || t("common:na"),
 	});
@@ -225,7 +215,7 @@ const OptimizationViewerPage = () => {
 								<CardTitle>
 									{t("optimizationViewer.bestResultTitle", {
 										trial:
-											optimizationResults?.best_trial?.trial_number || "N/A",
+											optimizationResults?.best_trial?.trial_number ?? "N/A",
 									})}
 								</CardTitle>
 								<CardDescription>
@@ -242,7 +232,7 @@ const OptimizationViewerPage = () => {
 										<pre className="p-4 bg-muted rounded-md text-sm font-mono whitespace-pre-wrap">
 											{JSON.stringify(optimizationResults.best_params, null, 2)}
 										</pre>
-										<div className="flex flex-col md:flex-row gap-4 pt-4 border-t">
+										{hasLegacyActions && <div className="flex flex-col md:flex-row gap-4 pt-4 border-t">
 											<Button
 												className="flex-1"
 												onClick={handleBacktestBestParams}
@@ -262,7 +252,7 @@ const OptimizationViewerPage = () => {
 												<PencilRuler className="w-4 h-4 mr-2" />
 												{t("optimizationViewer.loadInEditorButton")}
 											</Button>
-										</div>
+										</div>}
 									</>
 								) : (
 									<p className="text-muted-foreground">

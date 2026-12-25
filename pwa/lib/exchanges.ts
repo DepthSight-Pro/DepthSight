@@ -27,6 +27,8 @@ export const exchangeLogos: Record<string, string> = {
 	weex: `${BASE_PATH}logos/weex.svg`,
 	hyperliquid: `${BASE_PATH}logos/hyperliquid.svg`,
 	hl: `${BASE_PATH}logos/hyperliquid.svg`,
+	risex: `${BASE_PATH}logos/risex.svg`,
+	decibel: `${BASE_PATH}logos/decibel.svg`,
 };
 
 export const exchangeLabels: Record<string, string> = {
@@ -41,6 +43,8 @@ export const exchangeLabels: Record<string, string> = {
 	weex: "WEEX",
 	hyperliquid: "Hyperliquid",
 	hl: "Hyperliquid",
+	risex: "RISEx",
+	decibel: "Decibel",
 };
 
 export const activeMiningExchanges = ["bybit", "okx", "weex", "bitget"];

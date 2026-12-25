@@ -294,7 +294,15 @@ def _get_exchange_svg_icon(exchange: str | None) -> str:
         ex = "binance"
     else:
         ex = exchange.lower().strip()
-        for suffix in ["_testnet", "_futures", "_usdtm", "_usdm", "_linear", "_swap", "_spot"]:
+        for suffix in [
+            "_testnet",
+            "_futures",
+            "_usdtm",
+            "_usdm",
+            "_linear",
+            "_swap",
+            "_spot",
+        ]:
             if ex.endswith(suffix):
                 ex = ex[: -len(suffix)]
                 break
@@ -353,10 +361,22 @@ async def generate_trade_og_image(data: SharedTradeData) -> bytes:
     # Direction badge styling
     if is_long:
         dir_class = "dir-long"
-        dir_text = "LONG 10x" if "10X" in direction else f"{direction} 10x" if "X" not in direction else direction
+        dir_text = (
+            "LONG 10x"
+            if "10X" in direction
+            else f"{direction} 10x"
+            if "X" not in direction
+            else direction
+        )
     else:
         dir_class = "dir-short"
-        dir_text = "SHORT 10x" if "10X" in direction else f"{direction} 10x" if "X" not in direction else direction
+        dir_text = (
+            "SHORT 10x"
+            if "10X" in direction
+            else f"{direction} 10x"
+            if "X" not in direction
+            else direction
+        )
 
     # Symbol formatting
     raw_symbol = data.symbol or "Asset"
@@ -371,10 +391,14 @@ async def generate_trade_og_image(data: SharedTradeData) -> bytes:
     strat_badge_html = ""
     if data.strategy_name:
         esc_strat = html.escape(data.strategy_name[:26])
-        strat_badge_html = f"""<span class="strat-badge font-mono">⚡ {esc_strat}</span>"""
+        strat_badge_html = (
+            f"""<span class="strat-badge font-mono">⚡ {esc_strat}</span>"""
+        )
 
     # Trajectory SVG Curve
-    traj_status = (data.exit_reason or ("TAKE PROFIT" if is_profit else "STOP LOSS")).upper()
+    traj_status = (
+        data.exit_reason or ("TAKE PROFIT" if is_profit else "STOP LOSS")
+    ).upper()
     if is_profit:
         traj_area_d = "M 0 65 Q 40 60 70 45 T 140 25 T 200 10 L 200 80 L 0 80 Z"
         traj_line_d = "M 0 65 Q 40 60 70 45 T 140 25 T 200 10"
@@ -1017,4 +1041,3 @@ async def generate_trade_og_image(data: SharedTradeData) -> bytes:
     except Exception as e:
         logger.error(f"Playwright trade rendering failed: {e}", exc_info=True)
         raise
-

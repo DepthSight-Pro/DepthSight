@@ -1887,26 +1887,28 @@ class GeneticStrategyFinder:
                 ):
                     init_params[param] = round(random.uniform(*value_range), 2)
 
-        # Separate logic for SL and TP mutation (since their keys differ from GENE_POOL)
+        # Imported strategies may use units that the current gene pool does not vary.
         if random.random() < ind_pb:
             sl_type = init_params.get("sl_type")
             if sl_type == "percent_from_price":
-                # Was: GENE_POOL...["sl_value_percent"]
-                # Make sure you take exactly a range (tuple), not a list
-                init_params["sl_value"] = round(
-                    random.uniform(*GENE_POOL["initialization"]["sl_value_percent"]), 2
-                )
+                percent_range = self.gene_pool["initialization"].get("sl_value_percent")
+                if percent_range is not None:
+                    init_params["sl_value"] = round(random.uniform(*percent_range), 2)
             elif sl_type == "atr_multiplier":
                 init_params["sl_value"] = round(
                     random.uniform(*GENE_POOL["initialization"]["sl_value_atr"]), 2
                 )
 
-        # Same for TP, make sure you use the correct keys from the updated GENE_POOL
         if random.random() < ind_pb:
-            # We only left rr_multiplier in GENE_POOL, so it can be simplified:
-            init_params["tp_value"] = round(
-                random.uniform(*GENE_POOL["initialization"]["tp_value_rr"]), 2
-            )
+            tp_type = init_params.get("tp_type")
+            if tp_type == "percent_from_price":
+                percent_range = self.gene_pool["initialization"].get("tp_value_percent")
+                if percent_range is not None:
+                    init_params["tp_value"] = round(random.uniform(*percent_range), 2)
+            elif tp_type == "rr_multiplier":
+                init_params["tp_value"] = round(
+                    random.uniform(*GENE_POOL["initialization"]["tp_value_rr"]), 2
+                )
 
         # Mutation in filters and entryConditions
         for section_key in ["filters", "entryConditions"]:

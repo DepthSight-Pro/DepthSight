@@ -1,0 +1,39 @@
+x-tokyo-compute-limits: &tokyo-compute-limits
+  HUB_CLOUD_MONTHLY_MICROUSD: "10000000"
+  HUB_COMPUTE_MONTHLY_MICROUSD: "10000000"
+  HUB_COMPUTE_MAX_WORKERS: "1"
+  HUB_COMPUTE_REQUIRE_JOB_ISOLATION: "true"
+  HUB_ISOLATED_RESEARCH_ACCEPTED: ${TOKYO_RESEARCH_ACCEPTED:-turbo,precision}
+
+x-tokyo-pipeline: &tokyo-pipeline
+  CLOUD_HISTORY_PIPELINE_BUCKET: ${TOKYO_PIPELINE_BUCKET:?Configure the existing candidate bucket}
+  HUB_PIPELINE_ISOLATED: "true"
+  HUB_PIPELINE_ORIGIN: ${PUBLIC_BASE_URL:?Configure the canonical Hub URL}
+  HUB_PIPELINE_SIGNING_KEY: ${HUB_PIPELINE_SIGNING_KEY:?Load the existing Pipeline signing key}
+  HUB_PIPELINE_PROFILE: economy
+  HUB_PIPELINE_CAPACITY: ON_DEMAND
+  HUB_PIPELINE_RUN_SECONDS: "5400"
+  HUB_HISTORY_AUTO_PUBLISH: ${TOKYO_HISTORY_AUTO_PUBLISH:-false}
+
+services:
+  api:
+    image: depthsight-backend:${TOKYO_API_RELEASE:-${TOKYO_HUB_RELEASE:?Select the verified Hub image tag}}
+    environment:
+      <<: [*tokyo-compute-limits, *tokyo-pipeline]
+      HUB_ECS_PUBLIC_IP: ENABLED
+      HUB_HISTORY_DAILY_ADMIN_ID: ${TOKYO_HISTORY_DAILY_ADMIN_ID:-}
+      CLOUD_SIMULATION_ORACLE_FILE: ${TOKYO_SIMULATION_ORACLE_FILE:-}
+  websocket:
+    image: depthsight-backend:${TOKYO_HUB_RELEASE:?Select the verified Hub image tag}
+    environment: *tokyo-compute-limits
+  celery_worker:
+    image: depthsight-backend:${TOKYO_HUB_RELEASE:?Select the verified Hub image tag}
+  compute-control:
+    image: depthsight-compute-control:${TOKYO_COMPUTE_CONTROL_RELEASE:-${TOKYO_HUB_RELEASE:?Select the verified Hub image tag}}
+    environment:
+      <<: [*tokyo-compute-limits, *tokyo-pipeline]
+      CLOUD_HISTORY_BUCKET: ${TOKYO_HISTORY_BUCKET:-${CLOUD_HISTORY_BUCKET:-}}
+      CLOUD_HISTORY_PREFIX: ${TOKYO_HISTORY_PREFIX:-${CLOUD_HISTORY_PREFIX:-history}}
+      HUB_HISTORY_PUBLISH_ACCOUNT: ${TOKYO_HISTORY_PUBLISH_ACCOUNT:-}
+  frontend:
+    image: depthsight-frontend:${TOKYO_FRONTEND_RELEASE:-${TOKYO_HUB_RELEASE:?Select the verified Hub image tag}}

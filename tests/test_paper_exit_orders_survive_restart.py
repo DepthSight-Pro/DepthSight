@@ -284,7 +284,9 @@ async def test_restored_paper_position_keeps_a_real_resting_stop_loss():
 
     position = await _restart(controller)
 
-    stops = [o for o in paper_executor._open_orders.values() if o["type"] == "STOP_MARKET"]
+    stops = [
+        o for o in paper_executor._open_orders.values() if o["type"] == "STOP_MARKET"
+    ]
     assert len(stops) == 1, (
         f"expected exactly one resting stop-loss after the restart, found "
         f"{len(stops)} in {list(paper_executor._open_orders.values())}"
@@ -353,9 +355,7 @@ async def test_re_armed_stop_actually_fills_once_price_crosses():
     price below the stop. Only the settlement sink (`place_order`) is replaced,
     to keep the DB write out of a unit test; the trigger logic is production's.
     """
-    controller, paper_executor, data_consumer = _build_controller(
-        _persisted_position()
-    )
+    controller, paper_executor, data_consumer = _build_controller(_persisted_position())
     await _restart(controller)
 
     fills = []
@@ -500,9 +500,7 @@ async def test_ensure_repairs_when_the_flag_claims_a_stop_but_none_exists():
 
     await controller._ensure_paper_exit_orders_present()
 
-    resting_types = [
-        o.get("type") for o in paper_executor._open_orders.values()
-    ]
+    resting_types = [o.get("type") for o in paper_executor._open_orders.values()]
     assert "STOP_MARKET" in resting_types, (
         "the ensure must place a real STOP_MARKET even though the persisted "
         f"flags claim one is already placed; resting orders were {resting_types}"
@@ -554,15 +552,12 @@ async def test_non_open_paper_position_is_surfaced_never_silently_skipped(caplog
     assert restored is not None
     restored.status = "CLOSING"
 
-    import logging
     logging.getLogger("bot_module").propagate = True
     with caplog.at_level(logging.WARNING):
         await controller._ensure_paper_exit_orders_present()
 
     surfaced = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-    assert any(
-        "CLOSING" in m and SYMBOL in m for m in surfaced
-    ), (
+    assert any("CLOSING" in m and SYMBOL in m for m in surfaced), (
         "a paper position holding exposure in a non-OPEN status must be surfaced "
         f"at WARNING; warnings were {surfaced}"
     )
@@ -669,16 +664,18 @@ async def test_zero_quantity_closing_record_is_finalized_not_ignored():
     )
 
 
-@pytest.mark.skip(reason=(
-    "NOT YET WIRED. The PnL-preservation guard in _handle_final_exit is real and "
-    "reviewed, but this test could not be made to drive the real path: "
-    "_handle_final_exit resolves its executor through its own lookup and reaches "
-    "order-cancellation code that this harness does not wire, so the assertions "
-    "never run. A skipped test must NOT be read as coverage -- the guard is "
-    "currently verified by code reading only. Either wire the executor/cancel "
-    "surface in _build_controller, or drop this test and re-derive the guard "
-    "through the recovery path."
-))
+@pytest.mark.skip(
+    reason=(
+        "NOT YET WIRED. The PnL-preservation guard in _handle_final_exit is real and "
+        "reviewed, but this test could not be made to drive the real path: "
+        "_handle_final_exit resolves its executor through its own lookup and reaches "
+        "order-cancellation code that this harness does not wire, so the assertions "
+        "never run. A skipped test must NOT be read as coverage -- the guard is "
+        "currently verified by code reading only. Either wire the executor/cancel "
+        "surface in _build_controller, or drop this test and re-derive the guard "
+        "through the recovery path."
+    )
+)
 @pytest.mark.asyncio
 async def test_zero_price_finalization_preserves_already_booked_pnl():
     """A finalization-only close must NOT overwrite real, already-booked PnL.

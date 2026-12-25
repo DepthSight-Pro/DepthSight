@@ -1,10 +1,8 @@
-"""fetch_exchange_info() and get_symbol_info() MUST return the same shape.
-"""
+"""fetch_exchange_info() and get_symbol_info() MUST return the same shape."""
 
 import asyncio
 from typing import Any, Dict
 
-import pytest
 
 from bot_module.exchanges.ccxt_executor import CcxtExecutor
 
@@ -112,9 +110,7 @@ def test_get_symbol_info_and_fetch_exchange_info_agree():
     executor = _executor(markets, "futures_usdtm")
 
     single = asyncio.run(executor.get_symbol_info("BTCUSDT"))
-    bulk = _entry_by_symbol(
-        asyncio.run(executor.fetch_exchange_info()), "BTCUSDT"
-    )
+    bulk = _entry_by_symbol(asyncio.run(executor.fetch_exchange_info()), "BTCUSDT")
 
     for field in ("tick_size", "lot_params", "min_notional"):
         assert single.get(field) == bulk.get(field), (
@@ -163,4 +159,3 @@ def test_every_symbol_ccxt_actually_knows_has_a_tick_size():
     )
     for symbol in unknown:
         assert f"{symbol[:-4]}/USDT:USDT" not in markets
-

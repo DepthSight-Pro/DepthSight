@@ -1,6 +1,7 @@
 // pwa/services/api.ts
 
 import { useAccountStore } from "../stores/accountStore";
+import i18n from "../i18n";
 import type {
 	AccountStatusData,
 	Achievement,
@@ -393,7 +394,7 @@ export const refreshAuthToken = async (): Promise<string | null> => {
 	}
 };
 
-const apiFetch = async <T = unknown>(
+export const apiFetch = async <T = unknown>(
 	endpoint: string,
 	options: RequestInit = {},
 ): Promise<T> => {
@@ -482,6 +483,20 @@ interface AiChatResponse {
 	text_response: string;
 	session_id: string;
 	strategy_json?: StrategyConfigData | null;
+}
+
+async function waitForAiChat(response: AiChatResponse | { task_id: string }): Promise<AiChatResponse> {
+	if (!("task_id" in response)) return response;
+	const taskId = response.task_id;
+	const error = () => i18n.t("cloudAiTaskUnavailable", { id: taskId });
+	const deadline = Date.now() + 2 * 60 * 60 * 1000;
+	while (Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 4000));
+		const task = await apiFetch<{ status: string; results?: AiChatResponse; error_message?: string }>(`/tasks/${encodeURIComponent(taskId)}`);
+		if (task.status === "SUCCESS" && task.results) return task.results;
+		if (["FAILURE", "REVOKED"].includes(task.status)) throw new Error(task.error_message || error());
+	}
+	throw new Error(error());
 }
 
 export const api = {
@@ -601,11 +616,11 @@ export const api = {
 	},
 
 	// --- AI Chat ---
-	aiChat: (request: AiChatRequest): Promise<AiChatResponse> =>
-		apiFetch<AiChatResponse>("/ai/chat", {
+	aiChat: async (request: AiChatRequest): Promise<AiChatResponse> =>
+		waitForAiChat(await apiFetch<AiChatResponse | { task_id: string }>("/ai/chat", {
 			method: "POST",
 			body: JSON.stringify(request),
-		}),
+		})),
 	getLatestChatSession: (): Promise<string | null> =>
 		apiFetch<string | null>("/ai/chat/latest-session"),
 	initChatSession: (sessionId: string, initialMessage: string): Promise<void> =>

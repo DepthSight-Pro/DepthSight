@@ -107,7 +107,7 @@ async def test_backtest_task_publishes_realtime_progress(mocker, test_user):
         "slippage_pct": 0.0,
     }
     mock_trainer_instance.strategy_defaults = {}
-    mocker.patch("tasks.Trainer", return_value=mock_trainer_instance)
+    mocker.patch("bot_module.trainer.Trainer", return_value=mock_trainer_instance)
 
     # 5. Mock the entire DepthSightBacktester class to avoid errors in __init__
     # Use side_effect to capture progress_callback from constructor arguments
@@ -143,7 +143,10 @@ async def test_backtest_task_publishes_realtime_progress(mocker, test_user):
         mock_instance.strategy_instance = None
         return mock_instance
 
-    mocker.patch("tasks.DepthSightBacktester", side_effect=mock_backtester_constructor)
+    mocker.patch(
+        "bot_module.depthsight_backtester.DepthSightBacktester",
+        side_effect=mock_backtester_constructor,
+    )
 
     mock_celery_task = MagicMock()
     mock_celery_task.request.id = task_id

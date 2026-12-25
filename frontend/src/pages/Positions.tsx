@@ -46,7 +46,7 @@ import {
 	useTradeHistory,
 	useUpdatePositionSlTp,
 } from "@/lib/api";
-import { exchangeLabels, normalizeExchangeKey } from "@/lib/exchanges";
+import { exchangeLabels, normalizeExchangeKey, resolveKlineExchange } from "@/lib/exchanges";
 import { cn } from "@/lib/utils";
 import { useAccountStore } from "@/stores/accountStore";
 import type { PositionData } from "@/types/api";
@@ -184,11 +184,14 @@ export default function Positions() {
 				apiKeyIdRaw != null && apiKeyIdRaw !== ""
 					? Number(apiKeyIdRaw)
 					: undefined;
+			const apiKeyExchange =
+				apiKeyId != null ? apiKeysById.get(apiKeyId) : undefined;
+			const rawExchange = p.exchange ?? p.exchange_id ?? null;
 			const exKey =
-				normalizeExchangeKey(p.exchange ?? p.exchange_id) ??
-				(apiKeyId != null && apiKeysById.has(apiKeyId)
-					? normalizeExchangeKey(apiKeysById.get(apiKeyId))
-					: null);
+				normalizeExchangeKey(rawExchange) ??
+				normalizeExchangeKey(apiKeyExchange);
+			const klineExchange =
+				resolveKlineExchange(rawExchange, apiKeyExchange) ?? exKey;
 			const sl = p.stop_loss ?? p.stopLoss ?? null;
 			const tp = p.take_profit ?? p.takeProfit ?? null;
 			const liqRaw = Number(p.liquidation_price ?? p.liquidationPrice);
@@ -216,7 +219,7 @@ export default function Positions() {
 				strategy: p.strategy_name || p.strategy || "Quant Engine",
 				strategy_name: p.strategy_name || p.strategy || "Quant Engine",
 				exchange: exKey,
-				exchange_id: p.exchange ?? p.exchange_id ?? exKey ?? null,
+				exchange_id: klineExchange,
 				openedAgo: formatOpenedAgo(p.entry_time ?? p.entryTime, t("table.openedAgoActive", "Active")),
 				entryTime: p.entry_time ?? p.entryTime ?? null,
 				entry_time: p.entry_time ?? p.entryTime ?? null,
@@ -617,7 +620,7 @@ export default function Positions() {
 										<div className="mt-3 flex items-end justify-between">
 											<PositionSparkline
 												symbol={p.symbol}
-												exchange={p.exchange}
+												exchange={p.exchange_id ?? p.exchange}
 												fallbackPrice={p.mark}
 												width={150}
 												height={36}
@@ -1009,6 +1012,7 @@ export default function Positions() {
 						api_key_id: chartModalPos.api_key_id ?? chartModalPos.apiKeyId,
 						exchange:
 							chartModalPos.exchange ?? chartModalPos.exchange_id ?? null,
+						exchange_id: chartModalPos.exchange_id ?? null,
 						executions: chartModalPos.executions ?? [],
 						signal_details_json: chartModalPos.signal_details_json,
 						partial_tp_orders: chartModalPos.partial_tp_orders,

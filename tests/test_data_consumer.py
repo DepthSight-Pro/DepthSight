@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 import websockets
@@ -52,7 +53,47 @@ async def clear_global_data_consumer_state():
     data_consumer._global_active_pairs.clear()
 
 
-# Class MockPersistentWebSocket remains unchanged
+@pytest.mark.parametrize("sandbox", [True, False])
+@pytest.mark.asyncio
+async def test_ccxt_subscription_can_reopen_after_last_consumer_stops(
+    monkeypatch, sandbox
+):
+    monkeypatch.setattr(global_config, "SCREENER_BACKGROUND_ENABLED", False)
+    monkeypatch.setattr(global_config, "SYMBOL_SOURCE_MODE", "MAIN_APP")
+    executor = SimpleNamespace(
+        exchange_id="binance", market_type="futures_usdtm", sandbox=sandbox
+    )
+    exchange = "binance_testnet" if sandbox else "binance"
+    stream_id = f"{exchange}:futures_usdtm:xrpusdt@kline_1m"
+
+    async def stream(*args):
+        await asyncio.Future()
+
+    previous_task = None
+    for _ in range(2):
+        consumer = DataConsumer(executor=executor, market_data_mode="direct")
+        monkeypatch.setattr(
+            consumer,
+            "_get_valid_symbols_from_exchange_info",
+            AsyncMock(return_value={"XRPUSDT"}),
+        )
+        monkeypatch.setattr(
+            consumer, "_ensure_history_loaded", AsyncMock(return_value=True)
+        )
+        monkeypatch.setattr(consumer, "_ccxt_pro_data_ws_loop", stream)
+
+        await consumer.start()
+        try:
+            await consumer.ensure_subscription("kline_1m", "XRPUSDT")
+            task = data_consumer._global_ws_registry[stream_id]["task"]
+            assert task is not previous_task
+            assert not task.done()
+            previous_task = task
+        finally:
+            await consumer.stop()
+
+        assert stream_id not in data_consumer._global_ws_registry
+        assert task.done()
 
 
 class MockPersistentWebSocket:
@@ -235,6 +276,30 @@ async def test_non_binance_history_uses_executor_ohlcv(monkeypatch):
     assert list(data_consumer._global_kline_cache[cache_key]) == [
         (1710000000000, 100.0, 110.0, 90.0, 105.0, 12.0)
     ]
+
+
+async def test_decibel_testnet_history_ends_at_latest_closed_minute(monkeypatch):
+    executor = AsyncMock()
+    executor.exchange_id = "decibel"
+    executor.sandbox = True
+    executor.market_type = "futures_usdtm"
+    executor.fetch_ohlcv.return_value = []
+    monkeypatch.setattr(
+        global_config, "REALTIME_HISTORY_LOOKBACK_DAYS", 3, raising=False
+    )
+    consumer = DataConsumer(loop=asyncio.get_running_loop(), executor=executor)
+
+    await consumer._download_initial_kline_history_for_key(
+        "decibel_testnet:futures_usdtm:XRPUSDT:1m", "XRPUSDT", "1m", "futures_usdtm"
+    )
+
+    executor.fetch_ohlcv.assert_awaited_once()
+    call = executor.fetch_ohlcv.await_args
+    assert call.args == ("XRPUSDT", "1m")
+    end = call.kwargs["params"]["endTime"]
+    assert (end + 1) % 60_000 == 0
+    assert end - call.kwargs["since"] + 1 == call.kwargs["limit"] * 60_000
+    assert 0 <= data_consumer.time.time() * 1000 - end <= 61_000
 
 
 # Tests start_stop and active_pairs_update remain unchanged

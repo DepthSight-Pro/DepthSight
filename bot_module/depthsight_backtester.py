@@ -39,6 +39,7 @@ except ImportError:
 from bot_module import (
     config,
 )
+from .backtest_trade_output import BacktestTradeOutput, insert_backtest_trade
 from .utils import (
     round_price_by_tick,
 )
@@ -295,14 +296,20 @@ class L2HistoricalDataReader:
                 return self._file_records_cache[data_file_path]
 
             if not data_file_path.exists():
-                return None
+                if not os.getenv("CLOUD_HISTORY_BUCKET"):
+                    return None
+                from bot_module.cloud_history import archived_l2
+
+                source_file = await asyncio.to_thread(archived_l2, data_file_path)
+            else:
+                source_file = data_file_path
 
             logger.info(
                 f"L2 cache MISS. Decompressing and caching L2 data from: {data_file_path}"
             )
             try:
                 dctx = zstandard.ZstdDecompressor()
-                with open(data_file_path, "rb") as f_compressed:
+                with open(source_file, "rb") as f_compressed:
                     with dctx.stream_reader(f_compressed) as reader:
                         records = list(msgpack.Unpacker(reader, raw=False))
 
@@ -418,6 +425,7 @@ class DepthSightBacktester:
         strategy_json: Optional[Dict[str, Any]] = None,
         foundation_weights: Optional[Dict[str, float]] = None,
         include_eod_in_log: bool = False,
+        trade_output: Optional[BacktestTradeOutput] = None,
     ):
         if historical_data:
             loaded_keys_in_backtester = list(historical_data.keys())
@@ -577,6 +585,15 @@ class DepthSightBacktester:
                     exc_info=True,
                 )
                 self._enable_ml_confirmation_backtest = False
+
+            if (
+                ml_confirmation_model_path_override
+                and os.getenv("CLOUD_HISTORY_BUCKET")
+                and not self._enable_ml_confirmation_backtest
+            ):
+                raise ValueError(
+                    "The configured cloud confirmation model could not be loaded."
+                )
 
         self.actual_trading_start_dt = actual_trading_start_dt
         self._last_signal_timestamp_per_symbol_strategy = {}
@@ -1337,6 +1354,7 @@ class DepthSightBacktester:
             )
 
         self.run_id = run_id
+        self.trade_output = trade_output
         self.db_session = db_session
 
         self._latest_closed_trade_for_report: Optional[Dict[str, Any]] = None
@@ -1345,8 +1363,12 @@ class DepthSightBacktester:
         self._i_current_candle: int = 0
         self._timestamp_dt_current_candle: Optional[datetime] = None
 
-        if self.run_id and not self.db_session:
+        if self.run_id and not self.db_session and trade_output is None:
             raise ValueError("db_session must be provided if run_id is specified.")
+        if trade_output is not None and (not run_id or db_session is not None):
+            raise ValueError(
+                "trade_output requires run_id and exclusive ownership of trade output."
+            )
 
         self.structured_report = {
             "event_counters": {
@@ -2116,12 +2138,11 @@ class DepthSightBacktester:
             else position_data.get("commission")
         )
 
-        if not self.run_id or not self.db_session:
+        trade_output = getattr(self, "trade_output", None)
+        if not self.run_id or (not self.db_session and trade_output is None):
             return
         if str(reason).upper() == "END_OF_DATA":
             return
-
-        from api import models
 
         try:
             decision_trace_raw = position_data.get("signal_details", {}).get(
@@ -2143,9 +2164,7 @@ class DepthSightBacktester:
                 position_data.get("signal_details", {}).get("entry_slippage_usd"),
             )
 
-            # 1. Create a parent trade record WITHOUT executions
-            db_trade = models.BacktestTrade(
-                backtest_run_id=self.run_id,
+            trade = dict(
                 client_order_id=client_order_id or str(uuid.uuid4()),
                 direction=direction.name if direction else "UNKNOWN",
                 timestamp_entry=entry_time,
@@ -2164,26 +2183,14 @@ class DepthSightBacktester:
                 l2_exit_slippage_usd=l2_exit_slippage_usd,
                 l2_filled_qty_at_exit=l2_filled_qty_at_exit,
             )
-            self.db_session.add(db_trade)
-            await self.db_session.flush()  # Getting ID for db_trade
-
-            # 2. Getting the list of executions from the position state
-            # This list already contains ALL necessary executions (entry, partial exits, and final exit),
-            # since they were added in run_async
             executions_to_save = position_data.get("executions", [])
+            if trade_output is not None:
+                await trade_output(trade, executions_to_save)
+                return
 
-            # 3. In a loop, create and add all child execution records
-            for exec_data in executions_to_save:
-                db_execution = models.BacktestTradeExecution(
-                    trade_id=db_trade.id,
-                    timestamp=exec_data["timestamp"],
-                    price=exec_data["price"],
-                    quantity=exec_data["quantity"],
-                    type=exec_data["type"],
-                )
-                self.db_session.add(db_execution)
-
-            # 4. Commit all changes (both trade and executions) in a single transaction
+            db_trade = await insert_backtest_trade(
+                self.db_session, self.run_id, trade, executions_to_save
+            )
             await self.db_session.commit()
             await self.db_session.refresh(db_trade)
             logger_backtest.info(
@@ -2191,6 +2198,8 @@ class DepthSightBacktester:
             )
 
         except Exception as e:
+            if trade_output is not None:
+                raise
             logger_backtest.error(
                 f"Failed to commit BacktestTrade and Executions to DB. Error: {e}",
                 exc_info=True,
@@ -3441,6 +3450,12 @@ class DepthSightBacktester:
                 start_dt = start_dt.replace(tzinfo=timezone.utc)
             if end_dt.tzinfo is None:
                 end_dt = end_dt.replace(tzinfo=timezone.utc)
+            if not base_path.exists() and os.getenv("CLOUD_HISTORY_BUCKET"):
+                from bot_module.cloud_history import read_cloud_history
+
+                return await asyncio.to_thread(
+                    read_cloud_history, symbol, "futures", "klines_1s", start_dt, end_dt
+                )
 
             # Iterate through months in the range
             current_month_start = date(start_dt.year, start_dt.month, 1)
@@ -3493,6 +3508,8 @@ class DepthSightBacktester:
                 f"[Backtester:{symbol}] Error during asynchronous loading of 1s data: {e}",
                 exc_info=True,
             )
+            if os.getenv("CLOUD_HISTORY_BUCKET"):
+                raise
             return None
 
     def _get_failed_filter_from_trace(self, trace: Dict[str, Any]) -> Optional[str]:
@@ -3513,7 +3530,7 @@ class DepthSightBacktester:
                     nodes_to_visit.extend(current_node.get("children", []))
         return None
 
-    async def run_async(self) -> Optional[Dict[str, Any]]:
+    async def run_async(self, *, cooperative: bool = False) -> Optional[Dict[str, Any]]:
         """
         Main asynchronous backtesting loop.
         Processes candles, generates signals, manages positions, and tracks progress.
@@ -3560,11 +3577,7 @@ class DepthSightBacktester:
             logger_backtest.error("Strategy instance not initialized. Cannot run.")
             return self._calculate_final_kpis_for_mode()
 
-        if (
-            is_ml_mode
-            and not is_ml_data_collection_mode
-            and self.ml_agent_instance is None
-        ):
+        if is_ml_mode and self.ml_agent_instance is None:
             logger_backtest.error(
                 "ML agent instance not provided for ML training/simulation. Cannot run."
             )
@@ -3728,10 +3741,15 @@ class DepthSightBacktester:
 
         self.last_processed_kline_close = 0.0
         kline_index_list_pd = self.klines.index
+        if is_ml_data_collection_mode:
+            label_highs = self.klines["high"].to_numpy(dtype=np.float64)
+            label_lows = self.klines["low"].to_numpy(dtype=np.float64)
 
         prev_pair_info_enriched: Optional[Dict[str, Any]] = None
 
         for i in range(self.final_loop_start_index, len(self.klines)):
+            if cooperative and i % 128 == 0:
+                await asyncio.sleep(0)
             if self._is_liquidated:
                 break
             try:
@@ -3871,6 +3889,38 @@ class DepthSightBacktester:
                             ]
                     except Exception:
                         market_data_full["open_interest"] = self.open_interest
+
+                if is_ml_data_collection_mode:
+                    label_end = i + self._ml_label_lookahead
+                    if label_end >= len(kline_index_list_pd):
+                        break
+                    if k_close <= 0:
+                        continue
+                    _, raw_features = self.ml_agent_instance._extract_and_normalize(
+                        market_data_full, pair_info_enriched
+                    )
+                    if raw_features:
+                        label = _get_ml_target_label_numba(
+                            label_highs,
+                            label_lows,
+                            i,
+                            label_end,
+                            k_close * (1 - self.y_true_max_drawdown_pct / 100),
+                            k_close * (1 + self.y_true_min_move_pct / 100),
+                            True,
+                        )
+                        collected_training_data_for_main_ml.append(
+                            {
+                                "timestamp_signal": timestamp_dt.isoformat(),
+                                "timestamp_close": kline_index_list_pd[
+                                    label_end
+                                ].isoformat(),
+                                "strategy": self.strategy_name,
+                                "y_true": label,
+                                "raw_features_json": raw_features,
+                            }
+                        )
+                    continue
 
                 # 1. Processing L2 and Aggregated (bookDepth) data
                 short_circuit_triggered = False

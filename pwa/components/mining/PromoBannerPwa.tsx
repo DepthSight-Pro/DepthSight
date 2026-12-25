@@ -153,7 +153,7 @@ export const PromoBannerPwa: React.FC<PromoBannerPwaProps> = ({
 							) : targetExKey === "bitget" ? (
 								<BitgetLogoSvg className="h-full w-full drop-shadow-[0_2px_8px_rgba(0,240,255,0.4)]" />
 							) : targetExLogo ? (
-								<img src={targetExLogo} alt={targetExLabel} className="h-full w-full object-contain" />
+								<img src={targetExLogo} alt={targetExLabel} className={`h-full w-full object-contain ${targetExKey === "decibel" ? "rounded-sm bg-white p-0.5" : ""}`} />
 							) : (
 								<Gift className="h-5 w-5 text-cyan-400" />
 							)}

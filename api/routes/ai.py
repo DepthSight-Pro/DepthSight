@@ -1,13 +1,13 @@
-import json
 import logging
-from typing import Callable, List, Optional
+from typing import Annotated, Callable, List, Optional
 
 import redis.asyncio as redis
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import ai_assistant, crud, models, schemas
+from ..ai_workflows import get_chat_and_save, schedule_ai_workflow
 from ..auth import get_current_user
 from ..database import get_db
 from ..dependencies import require_permission, get_redis_client_for_quota
@@ -292,7 +292,14 @@ def create_ai_routers(
     async def generate_strategy_from_text_ai_core_endpoint(
         request: schemas.GenerateStrategyRequest,
         current_user: models.User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+        idempotency_key: Annotated[str | None, Header()] = None,
     ):
+        queued = await schedule_ai_workflow(
+            db, current_user, None, "generate", request, idempotency_key=idempotency_key
+        )
+        if queued:
+            return queued
         logger.info(
             "User '%s' generating strategy from text prompt.", current_user.username
         )
@@ -343,59 +350,19 @@ def create_ai_routers(
         current_user: models.User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db),
         redis_client: redis.Redis = Depends(get_redis_client_for_quota),
+        idempotency_key: Annotated[str | None, Header()] = None,
     ):
-        user_message_data = schemas.AIChatMessageCreate(
-            session_id=request.session_id,
-            role="user",
-            content=request.text_prompt,
-            image_base64=request.image_base64,
-            image_mime_type=request.image_mime_type,
-        )
-        await crud.create_chat_message(
-            db, user_id=current_user.id, message_data=user_message_data
-        )
-
-        if request.history:
-            request.history = request.history[-20:]
-
-        try:
-            ai_response = await ai_assistant.get_chat_response(
-                request=request, user=current_user, db=db, redis_client=redis_client
+        if request.mode == "generator" or request.backtest_id:
+            queued = await schedule_ai_workflow(
+                db,
+                current_user,
+                redis_client,
+                "chat",
+                request,
+                idempotency_key=idempotency_key,
             )
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(
-                "Error getting AI response for user %s: %s",
-                current_user.id,
-                e,
-                exc_info=True,
-            )
-            error_message_data = schemas.AIChatMessageCreate(
-                session_id=request.session_id,
-                role="assistant",
-                content=f"Sorry, an error occurred: {e}",
-            )
-            await crud.create_chat_message(
-                db, user_id=current_user.id, message_data=error_message_data
-            )
-            await db.commit()
-            raise HTTPException(status_code=500, detail="Error processing AI request.")
-
-        assistant_content = ai_response.text_response
-        if request.mode == "generator" and ai_response.strategy_json:
-            assistant_content = json.dumps(ai_response.strategy_json, indent=2)
-
-        assistant_message_data = schemas.AIChatMessageCreate(
-            session_id=request.session_id,
-            role="assistant",
-            content=assistant_content,
-        )
-        await crud.create_chat_message(
-            db, user_id=current_user.id, message_data=assistant_message_data
-        )
-
-        await db.commit()
-        return ai_response
+            if queued:
+                return queued
+        return await get_chat_and_save(request, current_user, db, redis_client)
 
     return ai_meta_router, ai_core_router

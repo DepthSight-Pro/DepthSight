@@ -491,9 +491,9 @@ export interface BacktestResultsData {
 
 export interface OptimizationTrial {
 	trial_number: number;
-	value: number;
-	datetime_start: string;
-	datetime_complete: string;
+	value: number | null;
+	datetime_start: string | null;
+	datetime_complete: string | null;
 	params: Record<string, number | string | boolean>;
 }
 
@@ -977,9 +977,11 @@ export interface FoundStrategyData {
 	rank: number;
 	strategy_json: Record<string, unknown>;
 	fitness_score: number;
-	kpis_json:
-		| BacktestKpiResults
-		| { status: "PENDING_EVALUATION"; backtest_task_id: string };
+	kpis_json: Partial<BacktestKpiResults> & {
+		status?: "PENDING_EVALUATION" | "EVALUATION_COMPLETED" | "EVALUATION_UNAVAILABLE";
+		backtest_task_id?: string;
+		backtest_run_id?: string;
+	};
 }
 
 // --- Types for Strategy Configurations ---
@@ -989,6 +991,7 @@ export interface StrategyConfigSummary {
 }
 
 export interface AddApiKeyPayload {
+	native_builder_fee_units?: number;
 	name: string;
 	api_key: string;
 	api_secret: string;
@@ -1581,11 +1584,57 @@ export interface StrategyBlockInfo {
 	params?: Record<string, unknown>;
 }
 
+export interface ExecutionTelemetryInfo {
+	signal_price?: number | null;
+	quoted_best_bid?: number | null;
+	quoted_best_ask?: number | null;
+	quoted_mid?: number | null;
+	mark_price_entry?: number | null;
+	spread_entry_bps?: number | null;
+	entry_slippage_bps?: number | null;
+	exit_slippage_bps?: number | null;
+	order_type_entry?: string | null;
+	entry_ack_status?: string | null;
+	latency_send_to_ack_ms?: number | null;
+	latency_ack_to_fill_ms?: number | null;
+	fills_count?: number | null;
+	maker_ratio?: number | null;
+	funding_rate_entry?: number | null;
+	entry_commission_usd?: number | null;
+	total_commission_usd?: number | null;
+	close_reason?: string | null;
+	[key: string]: unknown;
+}
+
+export interface HedgeTelemetryInfo {
+	group_id?: string | null;
+	hedge_pair_id?: string | null;
+	role?: string | null;
+	exit_policy?: string | null;
+	size_mode?: string | null;
+	partner_exchange?: string | null;
+	counterparty_venue?: string | null;
+	spread_exit_threshold_pct?: number | null;
+	spread_convergence_ratio_pct?: number | null;
+	entry_spread_bps?: number | null;
+	exit_spread_bps?: number | null;
+	basis_entry_bps?: number | null;
+	basis_exit_bps?: number | null;
+	match_state?: string | null;
+	unwind_cost_bps?: number | null;
+	all_in_cost_bps?: number | null;
+	[key: string]: unknown;
+}
+
 export interface MarketContextInfo {
+	schema_version?: number | null;
+	mode?: "directional" | "hedge" | string | null;
 	session?: string | null;
 	natr?: number | null;
 	adx?: number | null;
 	volume_ratio?: number | null;
+	execution?: ExecutionTelemetryInfo | null;
+	hedge?: HedgeTelemetryInfo | null;
 	[key: string]: unknown;
 }
 

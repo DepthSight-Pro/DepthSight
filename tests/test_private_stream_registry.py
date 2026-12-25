@@ -127,12 +127,12 @@ async def test_release_stops_at_zero_and_migrates_owner():
     assert reg.stream_owner("bitget", 7) == "a"
 
     await reg.release_stream("bitget", 7, "a")  # owner leaves, b remains
-    assert stopped == [], "loop must migrate, not stop"
+    assert stopped == ["a"], "migration closes the previous owner transport"
     assert reg.is_stream_running("bitget", 7) is True
     assert reg.stream_owner("bitget", 7) == "b"
 
     await reg.release_stream("bitget", 7, "b")
-    assert stopped == ["b"], "last release stops the loop"
+    assert stopped == ["a", "b"], "last release stops the new owner transport"
     assert reg.is_stream_running("bitget", 7) is False
 
 

@@ -1,8 +1,11 @@
 from datetime import date
 from fastapi import Depends, HTTPException, status
 from typing import Any
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from .models import User
 from .auth import get_current_user
+from .database import get_db
 from .redis_client import get_redis_client
 from .plans import plans_config
 import redis.asyncio as redis
@@ -18,6 +21,10 @@ TASK_FEATURES = [
     "run_genetic_search",
     "generate_dataset",
     "train_model",
+    "simulation_inspector",
+    "simulation",
+    "autopilot",
+    "ai_workflow",
 ]
 
 
@@ -47,6 +54,7 @@ def check_concurrent_task_limit(feature: str):
     async def dependency(
         user: User = Depends(get_current_user),
         redis_client: redis.Redis = Depends(get_redis_client),
+        db: AsyncSession = Depends(get_db),
     ):
         if feature not in TASK_FEATURES:
             return user
@@ -61,6 +69,19 @@ def check_concurrent_task_limit(feature: str):
         redis_key = f"concurrent_tasks:user:{user.id}"
         current_tasks_raw = await redis_client.get(redis_key)
         current_tasks = int(current_tasks_raw) if current_tasks_raw else 0
+        from .cloud_compute import CLOSED, uses_cloud_compute, ComputeUnavailable
+        from .models import CloudComputeJob
+
+        try:
+            if uses_cloud_compute() and db is not None:
+                job = CloudComputeJob
+                current_tasks += await db.scalar(
+                    select(func.count())
+                    .select_from(job)
+                    .where(job.user_id == user.id, job.state != CLOSED)
+                )
+        except ComputeUnavailable as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
         if current_tasks >= concurrent_limit:
             raise HTTPException(

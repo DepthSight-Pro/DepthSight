@@ -42,6 +42,33 @@ def format_optional_price(value: Any) -> str:
     return format_float_detail(value)
 
 
+def _native_live_pair(pair_info: Dict[str, Any]) -> bool:
+    return bool(pair_info.get("is_live_mode")) and str(
+        pair_info.get("market_data_exchange", "")
+    ).lower().removesuffix("_testnet") in {"risex", "decibel"}
+
+
+def _project_native_indicators(pair_info: Dict[str, Any]) -> None:
+    """Select only the base timeframe requested by this native strategy."""
+    if not _native_live_pair(pair_info):
+        return
+    frames = pair_info.get("_native_indicator_frames")
+    if not isinstance(frames, dict):
+        return
+    for indicators in frames.values():
+        for key in indicators:
+            pair_info.pop(key, None)
+    pair_info.update(frames.get(pair_info.get("candle_timeframe", "1m"), {}))
+
+
+def _native_htf_market_data(pair_info, htf_pair_info, market_data):
+    if not _native_live_pair(pair_info):
+        return market_data
+    key = f"kline_{htf_pair_info['candle_timeframe']}"
+    bound = htf_pair_info["current_candle_index"] + 1
+    return {**market_data, key: market_data[key].iloc[:bound]}
+
+
 def position_uses_no_stop_loss(position: Any) -> bool:
     signal_details = getattr(position, "signal_details", {}) or {}
     details_flag = (
@@ -2188,6 +2215,45 @@ class BaseStrategy:
             "price_action_analyzer": self._check_condition_price_action,
         }
 
+    def runtime_checkpoint(self) -> dict:
+        """Record state that cannot be rebuilt from closed market history."""
+        return {
+            "return_to_level": {
+                key: {
+                    name: value.isoformat() if isinstance(value, datetime) else value
+                    for name, value in state.items()
+                }
+                for key, state in self._rtl_state.items()
+            },
+            "tv_signals": dict(self.active_tv_signals),
+        }
+
+    def restore_runtime_checkpoint(self, checkpoint: dict) -> None:
+        retests = {}
+        for key, state in checkpoint["return_to_level"].items():
+            restored = {}
+            for name, value in state.items():
+                if name in {"departed", "departed_above"} and type(value) is bool:
+                    restored[name] = value
+                elif name in {"departed_at", "confirmed_at", "fired_at"}:
+                    restored[name] = (
+                        datetime.fromisoformat(value) if value is not None else None
+                    )
+                else:
+                    raise ValueError("Invalid return-to-level checkpoint")
+            retests[key] = restored
+        signals = checkpoint["tv_signals"]
+        if not all(
+            type(expiry) in {int, float} and math.isfinite(expiry)
+            for expiry in signals.values()
+        ):
+            raise ValueError("Invalid TradingView signal checkpoint")
+        self._rtl_state = retests
+        now = time.time()
+        self.active_tv_signals = {
+            key: expiry for key, expiry in signals.items() if expiry > now
+        }
+
     def notify_closure(self, candle_index: int):
         """
         Notifies the strategy about closing a position on a specific candle.
@@ -3380,6 +3446,10 @@ class BaseStrategy:
                             or "1m"
                         )
 
+        _project_native_indicators(pair_info)
+        if prev_pair_info:
+            _project_native_indicators(prev_pair_info)
+
         if not self.enabled:
             return None, 0.0, None
 
@@ -3528,6 +3598,17 @@ class BaseStrategy:
         Public method for managing an open position.
         FINAL FIXED VERSION: More reliable and consistent exit check logic.
         """
+        if _native_live_pair(pair_info):
+            visual_config = self._instance_params.get("config") or {}
+            pair_info.setdefault(
+                "candle_timeframe",
+                visual_config.get("tradingTimeframe")
+                or visual_config.get("entryTrigger", {}).get("timeframe")
+                or "1m",
+            )
+            _project_native_indicators(pair_info)
+            if prev_pair_info:
+                _project_native_indicators(prev_pair_info)
         log_prefix = f"[PM_DEBUG|{position.symbol}|{position.client_order_id[:8] if position.client_order_id else 'None'}]"
         current_sl_price = (
             position.current_sl_price if position_has_active_stop(position) else None
@@ -5405,6 +5486,12 @@ class BaseStrategy:
                 pair_info, market_data, htf_timeframe
             )
             if htf_pair_info is None:
+                if _native_live_pair(pair_info):
+                    trace["result"] = False
+                    trace["details"]["error"] = (
+                        f"HTF data for '{htf_timeframe}' unavailable"
+                    )
+                    return False, trace
                 htf_pair_info = pair_info
                 trace["details"]["warning"] = (
                     f"HTF data for '{htf_timeframe}' not available, using current timeframe"
@@ -5421,7 +5508,7 @@ class BaseStrategy:
                 child_result, child_trace = self._evaluate_compiled_condition_tree_fast(
                     child_node,
                     htf_pair_info,
-                    market_data,
+                    _native_htf_market_data(pair_info, htf_pair_info, market_data),
                     prev_pair_info,
                     position=position,
                     _depth=_depth + 1,
@@ -5585,6 +5672,12 @@ class BaseStrategy:
                 pair_info, market_data, htf_timeframe
             )
             if htf_pair_info is None:
+                if _native_live_pair(pair_info):
+                    trace["result"] = False
+                    trace["details"]["error"] = (
+                        f"HTF data for '{htf_timeframe}' unavailable"
+                    )
+                    return False, trace
                 htf_pair_info = pair_info
                 trace["details"]["warning"] = (
                     f"HTF data for '{htf_timeframe}' not available, using current timeframe"
@@ -5601,7 +5694,7 @@ class BaseStrategy:
                 child_result, child_trace = self._evaluate_condition_tree_fast(
                     child_node,
                     htf_pair_info,
-                    market_data,
+                    _native_htf_market_data(pair_info, htf_pair_info, market_data),
                     prev_pair_info,
                     position=position,
                     _depth=_depth + 1,
@@ -5802,6 +5895,12 @@ class BaseStrategy:
             )
 
             if htf_pair_info is None:
+                if _native_live_pair(pair_info):
+                    trace["result"] = False
+                    trace["details"]["error"] = (
+                        f"HTF data for '{htf_timeframe}' unavailable"
+                    )
+                    return False, trace
                 # If HTF data could not be retrieved, use the current pair_info
                 logger.warning(
                     f"{indent}[senior_tf_confluence] Could not create HTF pair_info for '{htf_timeframe}'. Using current pair_info."
@@ -5826,7 +5925,7 @@ class BaseStrategy:
                 child_result, child_trace = self._evaluate_condition_tree(
                     child_node,
                     htf_pair_info,
-                    market_data,
+                    _native_htf_market_data(pair_info, htf_pair_info, market_data),
                     prev_pair_info,
                     position=position,
                     _depth=_depth + 1,
@@ -5961,19 +6060,52 @@ class BaseStrategy:
             )
             return None
 
-        # Copying current pair_info as a base
-        htf_pair_info = pair_info.copy()
+        native = _native_live_pair(pair_info)
+        closed_position = len(htf_df) - 2  # legacy CEX/backtest policy
+        if native:
+            try:
+                interval = pd.to_timedelta(htf_timeframe)
+                asof = pd.Timestamp(pair_info["timestamp_dt"])
+                if asof.tzinfo is None:
+                    asof = asof.tz_localize("UTC")
+                timestamps = pd.to_datetime(htf_df.index, utc=True)
+                if (
+                    interval <= pd.Timedelta(0)
+                    or not timestamps.is_monotonic_increasing
+                    or not timestamps.is_unique
+                ):
+                    return None
+                closed = np.flatnonzero(timestamps + interval <= asof)
+                if len(closed) == 0:
+                    return None
+                closed_position = int(closed[-1])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None
+            # Never borrow base-TF OHLC or indicators.
+            metadata = {
+                "symbol",
+                "market_type",
+                "market_data_exchange",
+                "exchange",
+                "timestamp_dt",
+                "tick_size",
+                "is_live_mode",
+                "is_backtest_mode",
+            }
+            htf_pair_info = {
+                key: value
+                for key, value in pair_info.items()
+                if key in metadata or key.startswith("tape_")
+            }
+            htf_pair_info["candle_timeframe"] = htf_timeframe
+            htf_pair_info["current_candle_index"] = closed_position
+        else:
+            htf_pair_info = pair_info.copy()
 
         try:
-            # Take the last CLOSED candle (shift 1, as the current one is not yet closed)
-            if len(htf_df) < 2:
-                logger.warning(
-                    f"[_create_htf_pair_info] Not enough HTF candles (need at least 2, got {len(htf_df)})"
-                )
+            if closed_position < 0:
                 return None
-
-            # Use the second-to-last candle, as the last one might be unclosed
-            last_closed_candle = htf_df.iloc[-2]
+            last_closed_candle = htf_df.iloc[closed_position]
 
             # Updating OHLCV data
             htf_pair_info["htf_timeframe"] = htf_timeframe
@@ -5996,7 +6128,9 @@ class BaseStrategy:
                     length=14,
                 )
                 if atr_series is not None and len(atr_series) > 1:
-                    htf_atr = atr_series.iloc[-2]  # Using value for a closed candle
+                    htf_atr = atr_series.iloc[
+                        closed_position
+                    ]  # Using value for a closed candle
                     if not pd.isna(htf_atr):
                         htf_pair_info["atr"] = float(htf_atr)
                         htf_pair_info["ATR_14"] = float(htf_atr)
@@ -6004,7 +6138,7 @@ class BaseStrategy:
                 # RSI (14 periods)
                 rsi_series = ta.rsi(close=htf_df["close"], length=14)
                 if rsi_series is not None and len(rsi_series) > 1:
-                    htf_rsi = rsi_series.iloc[-2]
+                    htf_rsi = rsi_series.iloc[closed_position]
                     if not pd.isna(htf_rsi):
                         htf_pair_info["rsi_14"] = float(htf_rsi)
                         htf_pair_info["RSI_14"] = float(htf_rsi)
@@ -6021,7 +6155,7 @@ class BaseStrategy:
                     and "ADX_14" in adx_result.columns
                     and len(adx_result) > 1
                 ):
-                    htf_adx = adx_result["ADX_14"].iloc[-2]
+                    htf_adx = adx_result["ADX_14"].iloc[closed_position]
                     if not pd.isna(htf_adx):
                         htf_pair_info["adx_14"] = float(htf_adx)
                         htf_pair_info["ADX_14"] = float(htf_adx)
@@ -6030,26 +6164,26 @@ class BaseStrategy:
                 # SMA (20 and 50 periods)
                 sma_20 = ta.sma(close=htf_df["close"], length=20)
                 if sma_20 is not None and len(sma_20) > 1:
-                    val = sma_20.iloc[-2]
+                    val = sma_20.iloc[closed_position]
                     if not pd.isna(val):
                         htf_pair_info["SMA_20"] = float(val)
 
                 sma_50 = ta.sma(close=htf_df["close"], length=50)
                 if sma_50 is not None and len(sma_50) > 1:
-                    val = sma_50.iloc[-2]
+                    val = sma_50.iloc[closed_position]
                     if not pd.isna(val):
                         htf_pair_info["SMA_50"] = float(val)
 
                 # EMA (9 and 21 periods)
                 ema_9 = ta.ema(close=htf_df["close"], length=9)
                 if ema_9 is not None and len(ema_9) > 1:
-                    val = ema_9.iloc[-2]
+                    val = ema_9.iloc[closed_position]
                     if not pd.isna(val):
                         htf_pair_info["EMA_9"] = float(val)
 
                 ema_21 = ta.ema(close=htf_df["close"], length=21)
                 if ema_21 is not None and len(ema_21) > 1:
-                    val = ema_21.iloc[-2]
+                    val = ema_21.iloc[closed_position]
                     if not pd.isna(val):
                         htf_pair_info["EMA_21"] = float(val)
 
@@ -9284,13 +9418,22 @@ class BaseStrategy:
         conflict = int(self._resolve_value(params.get("conflict_ticks", 2), context))
         near = int(self._resolve_value(params.get("near_ticks", 5), context))
 
+        native = _native_live_pair(pair_info)
+        if native:
+            depth = market_data.get("depth_trading")
+            if (
+                not isinstance(depth, dict)
+                or not depth.get("bids")
+                or not depth.get("asks")
+            ):
+                return False, {"error": "Native trading depth unavailable"}
         # 2. Calls the ORIGINAL function with correct, unpacked arguments
         analysis_result = _check_foundation_orderbook(
             pair_info=pair_info,
             market_data=market_data,
             min_density_usd=min_density,
             levels_to_check=levels,
-            use_analysis=True,  # Assume that we always use companion orderbook
+            use_analysis=not native,  # Native perps have no companion spot book
             conflict_ticks=conflict,
             near_ticks=near,
             side=side,
@@ -9318,6 +9461,10 @@ class BaseStrategy:
             else None,
         }
 
+        if native:
+            return bool(is_met), {
+                key: value for key, value in details.items() if value is not None
+            }
         return is_met, details
 
     # AI_CONTEXT_END

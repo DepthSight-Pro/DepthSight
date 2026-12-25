@@ -570,6 +570,8 @@ async def enrich_market_context_for_ai(text_prompt: str) -> str:
     """
     if not text_prompt:
         return ""
+    if access := active_ai():
+        return await access.call("market-context", prompt=text_prompt)
     import re
 
     # 1. Search for full tickers ending with USDT (e.g., SOLUSDT, ARIAUSDT, 1000PEPEUSDT)
@@ -1023,6 +1025,15 @@ async def _generate_vertex_agent_builder_json_response(
     max_output_tokens: int = 8192,
     model_name: Optional[str] = None,
 ) -> str:
+    if access := active_ai():
+        return await access.call(
+            "json",
+            system=system_prompt,
+            prompt=user_prompt,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
+            max_tokens=min(8192, max_output_tokens),
+        )
     if image_base64 or image_mime_type:
         logger.debug(
             "Dialogflow Conversational Agent API only supports text input; image payload is omitted."
@@ -1167,6 +1178,8 @@ async def _generate_vertex_agent_builder_text_response(
 
 
 def _ensure_ai_provider_configured() -> str:
+    if access := active_ai():
+        return access.provider
     provider = _get_active_ai_provider()
     if provider == "google":
         _ensure_google_client_configured()
@@ -1885,6 +1898,15 @@ async def _generate_json_response(
     max_output_tokens: int = 8192,
     model_name: Optional[str] = None,
 ) -> str:
+    if access := active_ai():
+        return await access.call(
+            "json",
+            system=system_prompt,
+            prompt=user_prompt,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
+            max_tokens=min(8192, max_output_tokens),
+        )
     provider = _ensure_ai_provider_configured()
     actual_model = model_name or _get_active_model_name(provider)
     logger.info(
@@ -1959,6 +1981,14 @@ async def _generate_text_response(
         image_base64 = None
         image_mime_type = None
 
+    if access := active_ai():
+        return await access.call(
+            "text",
+            system=system_instruction,
+            messages=messages,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
+        )
     provider = _ensure_ai_provider_configured()
     logger.info(
         f"Generating AI text via provider '{provider}' using model '{_get_active_model_name(provider)}'"
@@ -2004,14 +2034,17 @@ async def get_chat_response(
     user: models.User,
     db: AsyncSession = Depends(get_db),
     redis_client: redis.Redis = Depends(get_redis_client_for_quota),
+    *,
+    quota_db: AsyncSession | None = None,
 ) -> schemas.AIChatResponse:
     """
     Processes requests to the AI Co-Pilot.
     Uses 'mode' to choose between 'advisor' (cheap Flash model for analysis)
     and 'generator' (powerful Pro model to generate JSON).
     """
-    # Grant achievement for using AI assistant
-    await grant_achievement(db, user.id, "used_ai_assistant")
+    access = active_ai()
+    if access is None:
+        await grant_achievement(db, user.id, "used_ai_assistant")
 
     mode = request.mode or "advisor"
     logger.info(f"AI Chat request from user '{user.username}'. Mode: {mode}")
@@ -2025,13 +2058,17 @@ async def get_chat_response(
 
     active_provider = _ensure_ai_provider_configured()
 
-    # Quota check before API call
-    quota_manager = QuotaManager(user, redis_client, db)
-    if not await quota_manager.check_and_consume("use_ai_assistant"):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="You have exceeded the usage limit for the AI Assistant on your current plan.",
+    # A scoped worker has already consumed the account's quota on the Hub.
+    if access is None:
+        # Quota check before API call
+        quota_manager = QuotaManager(
+            user, redis_client, quota_db if quota_db is not None else db
         )
+        if not await quota_manager.check_and_consume("use_ai_assistant"):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="You have exceeded the usage limit for the AI Assistant on your current plan.",
+            )
 
     # ==========================================================================
     # GENERATOR MODE (PRO MODEL)
@@ -2041,7 +2078,11 @@ async def get_chat_response(
             logger.error("AI Generator (Pro) prompt is not cached. Cannot proceed.")
             raise ConnectionError("AI Generator prompt is not ready.")
 
-        db_history = await crud.get_chat_history(db, user.id, session_id)
+        db_history = (
+            access.history
+            if access
+            else await crud.get_chat_history(db, user.id, session_id)
+        )
         logger.info(
             f"Generator mode: Retrieved {len(db_history)} messages from DB for session {session_id}"
         )
@@ -2110,8 +2151,12 @@ async def get_chat_response(
 
         # Add backtest context if present
         if request.backtest_id:
-            db_run = await crud.get_backtest_run_by_any_id(
-                db, user_id=user.id, identity=request.backtest_id
+            db_run = (
+                access.backtest
+                if access
+                else await crud.get_backtest_run_by_any_id(
+                    db, user_id=user.id, identity=request.backtest_id
+                )
             )
             if db_run:
                 user_prompt_parts.append("\n\n# BACKTEST ANALYSIS CONTEXT:")
@@ -2215,7 +2260,11 @@ async def get_chat_response(
             "# The user is asking a general question without specific context."
         )
 
-        db_history = await crud.get_chat_history(db, user.id, session_id)
+        db_history = (
+            access.history
+            if access
+            else await crud.get_chat_history(db, user.id, session_id)
+        )
         logger.info(
             f"Retrieved {len(db_history)} messages from DB for session {session_id}"
         )
@@ -2246,8 +2295,12 @@ async def get_chat_response(
         logger.info(f"Advisor mode: Processing message for session {session_id}")
 
         if request.backtest_id:
-            db_run = await crud.get_backtest_run_by_any_id(
-                db, user_id=user.id, identity=request.backtest_id
+            db_run = (
+                access.backtest
+                if access
+                else await crud.get_backtest_run_by_any_id(
+                    db, user_id=user.id, identity=request.backtest_id
+                )
             )
             if db_run:
                 combinations_map = defaultdict(
@@ -2478,7 +2531,15 @@ This table shows the performance of specific groups of foundations that triggere
             )
 
 
-from .mcp_memory_server import get_mcp_client
+from .mcp_memory_server import get_mcp_client as _get_mcp_client
+from infra.research_context import active_ai
+
+
+async def get_mcp_client():
+    if access := active_ai():
+        return access
+    return await _get_mcp_client()
+
 
 # Mapping from JSON Schema types to Gemini types for MCP tool conversion
 _JSON_TYPE_TO_GEMINI = {
@@ -2558,6 +2619,46 @@ def _mcp_tools_to_gemini_tool(mcp_tools: list) -> dict:
     return {"function_declarations": declarations}
 
 
+async def _strategy_chat_completion(active_provider, payload):
+    api_url = os.getenv("QWEN_API_URL", DEFAULT_QWEN_URL).strip() or DEFAULT_QWEN_URL
+    api_key = os.getenv("QWEN_API_KEY", "").strip()
+    if active_provider == "openrouter":
+        api_url = (
+            os.getenv("OPENROUTER_API_URL", DEFAULT_OPENROUTER_URL).strip()
+            or DEFAULT_OPENROUTER_URL
+        )
+        api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+    if not api_key:
+        raise ConnectionError(f"{active_provider.upper()}_API_KEY is not configured.")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if active_provider == "openrouter":
+        headers.update(_build_openrouter_headers())
+
+    logger.info(f"Sending {active_provider} strategy request...")
+    timeout_seconds = float(
+        os.getenv("QWEN_TIMEOUT_SECONDS", str(DEFAULT_QWEN_TIMEOUT_SECONDS))
+    )
+    if active_provider == "openrouter":
+        timeout_seconds = float(
+            os.getenv(
+                "OPENROUTER_TIMEOUT_SECONDS",
+                str(DEFAULT_OPENROUTER_TIMEOUT_SECONDS),
+            )
+        )
+
+    async with httpx.AsyncClient(timeout=timeout_seconds) as http_client:
+        response = await http_client.post(api_url, headers=headers, json=payload)
+        response.raise_for_status()
+        res_data = response.json()
+
+    return res_data
+
+
 async def generate_strategy_json_from_prompt(
     request: schemas.GenerateStrategyRequest,
     current_user: models.User,
@@ -2571,6 +2672,7 @@ async def generate_strategy_json_from_prompt(
         request.image_base64 = None
         request.image_mime_type = None
 
+    access = active_ai()
     active_provider = _ensure_ai_provider_configured()
 
     market_context_str = await enrich_market_context_for_ai(request.text_prompt)
@@ -2591,38 +2693,43 @@ async def generate_strategy_json_from_prompt(
         from sqlalchemy import or_, select
         from .database import async_session_factory
 
-        try:
-            async with async_session_factory() as db_session:
-                has_community = bool(
-                    getattr(current_user, "share_community_memories", False)
-                )
-                tag_query = select(models.AgentMemory.tags)
-                if has_community:
-                    tag_query = tag_query.where(
-                        or_(
-                            models.AgentMemory.user_id == current_user.id,
-                            models.AgentMemory.visibility == "community",
+        if access:
+            tags_str = ", ".join(
+                repr(tag) for tag in access.job.snapshot["ai"].get("memory_tags", [])
+            )
+        else:
+            try:
+                async with async_session_factory() as db_session:
+                    has_community = bool(
+                        getattr(current_user, "share_community_memories", False)
+                    )
+                    tag_query = select(models.AgentMemory.tags)
+                    if has_community:
+                        tag_query = tag_query.where(
+                            or_(
+                                models.AgentMemory.user_id == current_user.id,
+                                models.AgentMemory.visibility == "community",
+                            )
                         )
-                    )
-                else:
-                    tag_query = tag_query.where(
-                        models.AgentMemory.user_id == current_user.id
-                    )
-                result = await db_session.execute(tag_query)
-                tag_rows = result.scalars().all()
-                unique_tags = set()
-                for t_list in tag_rows:
-                    if t_list:
-                        for t in t_list:
-                            if isinstance(t, str):
-                                unique_tags.add(t.strip().lower())
+                    else:
+                        tag_query = tag_query.where(
+                            models.AgentMemory.user_id == current_user.id
+                        )
+                    result = await db_session.execute(tag_query)
+                    tag_rows = result.scalars().all()
+                    unique_tags = set()
+                    for t_list in tag_rows:
+                        if t_list:
+                            for t in t_list:
+                                if isinstance(t, str):
+                                    unique_tags.add(t.strip().lower())
 
-                tags_str = ", ".join(f"'{t}'" for t in sorted(list(unique_tags)))
-                if not tags_str:
-                    tags_str = "'breakout', 'reversion', 'trend', 'scalping'"
-        except Exception as e:
-            logger.error(f"Error querying tags dynamically: {e}", exc_info=True)
-            tags_str = "'breakout', 'reversion', 'trend', 'scalping'"
+                    tags_str = ", ".join(f"'{t}'" for t in sorted(list(unique_tags)))
+                    if not tags_str:
+                        tags_str = "'breakout', 'reversion', 'trend', 'scalping'"
+            except Exception as e:
+                logger.error(f"Error querying tags dynamically: {e}", exc_info=True)
+                tags_str = "'breakout', 'reversion', 'trend', 'scalping'"
 
         if getattr(request, "memory_summary", None):
             agent_block = f"""
@@ -2800,48 +2907,10 @@ You MUST strictly adhere to these guidelines and avoid the specified negative pa
                 else:
                     payload["response_format"] = {"type": "json_object"}
 
-                api_url = (
-                    os.getenv("QWEN_API_URL", DEFAULT_QWEN_URL).strip()
-                    or DEFAULT_QWEN_URL
-                )
-                api_key = os.getenv("QWEN_API_KEY", "").strip()
-                if active_provider == "openrouter":
-                    api_url = (
-                        os.getenv("OPENROUTER_API_URL", DEFAULT_OPENROUTER_URL).strip()
-                        or DEFAULT_OPENROUTER_URL
-                    )
-                    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-
-                if not api_key:
-                    raise ConnectionError(
-                        f"{active_provider.upper()}_API_KEY is not configured."
-                    )
-
-                headers = {
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                }
-                if active_provider == "openrouter":
-                    headers.update(_build_openrouter_headers())
-
-                logger.info(f"Sending {active_provider} request, turn {turn}...")
-                timeout_seconds = float(
-                    os.getenv("QWEN_TIMEOUT_SECONDS", str(DEFAULT_QWEN_TIMEOUT_SECONDS))
-                )
-                if active_provider == "openrouter":
-                    timeout_seconds = float(
-                        os.getenv(
-                            "OPENROUTER_TIMEOUT_SECONDS",
-                            str(DEFAULT_OPENROUTER_TIMEOUT_SECONDS),
-                        )
-                    )
-
-                async with httpx.AsyncClient(timeout=timeout_seconds) as http_client:
-                    response = await http_client.post(
-                        api_url, headers=headers, json=payload
-                    )
-                    response.raise_for_status()
-                    res_data = response.json()
+                if access:
+                    res_data = await access.call("chat-completion", payload=payload)
+                else:
+                    res_data = await _strategy_chat_completion(active_provider, payload)
 
                 choices = res_data.get("choices") or []
                 if not choices:
@@ -3062,9 +3131,13 @@ You MUST strictly adhere to these guidelines and avoid the specified negative pa
                 f"Failed to generate a valid strategy from the prompt. Please try to rephrase your request. Error: {e}"
             )
     try:
-        _ensure_google_client_configured()
-        client = _get_gemini_client()
-        model_name = _get_google_model_name() or "gemini-3-flash-preview"
+        if access:
+            client = None
+            model_name = access.model
+        else:
+            _ensure_google_client_configured()
+            client = _get_gemini_client()
+            model_name = _get_google_model_name() or "gemini-3-flash-preview"
     except Exception as e:
         logger.error(f"Failed to initialize Gemini client: {e}")
         raise ConnectionError(f"Could not initialize Gemini client: {e}")
@@ -3142,11 +3215,25 @@ You MUST strictly adhere to these guidelines and avoid the specified negative pa
             else:
                 config_args["response_mime_type"] = "application/json"
 
-            response = await client.aio.models.generate_content(
-                model=model_name,
-                contents=contents,
-                config=config_args,
-            )
+            if access:
+                from infra.research_context import encode_ai_value
+
+                raw_response = await access.call(
+                    "gemini",
+                    contents=encode_ai_value(contents),
+                    config=encode_ai_value(config_args),
+                )
+                from infra.research_context import decode_ai_value
+
+                response = types.GenerateContentResponse.model_validate(
+                    decode_ai_value(raw_response)
+                )
+            else:
+                response = await client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config_args,
+                )
 
             function_calls = getattr(response, "function_calls", None)
 

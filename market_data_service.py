@@ -21,6 +21,8 @@ from bot_module.data_consumer import (
     _global_kline_cache,
     _global_pairs_lock,
     _kline_cache_key,
+    _pair_state_cache_key,
+    _is_native_market_exchange,
     _trade_cache_key,
 )
 from bot_module.exchanges import create_exchange_executor
@@ -72,29 +74,36 @@ class MarketDataService:
         exchange_id = exchange_id.lower()
         if exchange_id not in self.consumers:
             logger.info("Creating DataConsumer for exchange: %s", exchange_id)
-            futures_executor = create_exchange_executor(
-                exchange=exchange_id,
-                api_key="",
-                api_secret="",
-                session=self.session,
-                market_type="futures_usdtm",
-            )
-            spot_executor = create_exchange_executor(
-                exchange=exchange_id,
-                api_key="",
-                api_secret="",
-                session=self.session,
-                market_type="spot",
-            )
+            if exchange_id.removesuffix("_testnet") in {"risex", "decibel"}:
+                from bot_module.exchanges.native.public import NativePublicMarket
+
+                futures_executor = NativePublicMarket(exchange_id, session=self.session)
+                spot_executor = None
+            else:
+                futures_executor = create_exchange_executor(
+                    exchange=exchange_id,
+                    api_key="",
+                    api_secret="",
+                    session=self.session,
+                    market_type="futures_usdtm",
+                )
+                spot_executor = create_exchange_executor(
+                    exchange=exchange_id,
+                    api_key="",
+                    api_secret="",
+                    session=self.session,
+                    market_type="spot",
+                )
             consumer = DataConsumer(
                 loop=asyncio.get_running_loop(),
                 executor=futures_executor,
                 market_data_mode="direct",
                 market_data_publish_callback=self._publish_market_payload,
             )
-            consumer.set_market_executors(
-                {"futures_usdtm": futures_executor, "spot": spot_executor}
-            )
+            executors = {"futures_usdtm": futures_executor}
+            if spot_executor is not None:
+                executors["spot"] = spot_executor
+            consumer.set_market_executors(executors)
             consumer._running = True
             self.consumers[exchange_id] = consumer
         return self.consumers[exchange_id]
@@ -377,8 +386,21 @@ class MarketDataService:
 
         snapshot: Optional[Dict[str, Any]] = None
         pair_state: Dict[str, Any] = {}
+        indicator_frames, frame_times = {}, {}
         async with _global_pairs_lock:
-            pair_state = dict(_global_active_pairs.get(symbol, {}))
+            pair_state = dict(
+                _global_active_pairs.get(
+                    _pair_state_cache_key(symbol, exchange_id, market_type), {}
+                )
+            )
+            if _is_native_market_exchange(exchange_id):
+                indicator_frames = {
+                    tf: dict(values)
+                    for tf, values in pair_state.pop(
+                        "_native_indicator_frames", {}
+                    ).items()
+                }
+                frame_times = dict(pair_state.pop("_native_indicator_frame_ms", {}))
 
         if data_type_key.startswith("kline_"):
             timeframe = data_type_key.split("_", 1)[1]
@@ -406,6 +428,9 @@ class MarketDataService:
                 # history served as current data right after resubscribe).
                 "last_candle_ms": last_candle_ms,
             }
+            if _is_native_market_exchange(exchange_id):
+                snapshot["indicators"] = indicator_frames.get(timeframe, {})
+                snapshot["indicator_bar_ms"] = frame_times.get(timeframe)
         elif data_type_key == "aggTrade":
             trade_key = _trade_cache_key(symbol, exchange_id, market_type)
             rows = list(_global_agg_trade_deques.get(trade_key) or [])
@@ -439,6 +464,8 @@ class MarketDataService:
                 "created_at_ms": int(time.time() * 1000),
             }
         elif data_type_key == "open_interest":
+            if _is_native_market_exchange(exchange_id):
+                return False
             consumer = self._get_consumer(exchange_id)
             df = await consumer.get_open_interest_history(symbol)
             if df is None or df.empty:

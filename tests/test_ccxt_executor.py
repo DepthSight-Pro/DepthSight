@@ -142,7 +142,8 @@ async def test_start_user_data_stream_skips_unreliable_sandbox_private_ws(
     assert getattr(executor, "_user_data_running", False) is False
 
 
-def test_map_ccxt_order_uses_average_and_filled_for_market_orders():
+@pytest.mark.parametrize("average", [2.5, None])
+def test_map_ccxt_order_uses_average_and_filled_for_market_orders(average):
     executor = make_executor("bybit")
 
     mapped = executor._map_ccxt_order_to_binance(
@@ -155,14 +156,15 @@ def test_map_ccxt_order_uses_average_and_filled_for_market_orders():
             "status": None,
             "amount": 12,
             "filled": 12,
-            "price": None,
-            "average": 2.5,
+            "price": 2.4,
+            "average": average,
         }
     )
 
     assert mapped["status"] == "FILLED"
-    assert mapped["price"] == "2.5"
-    assert mapped["avgPrice"] == "2.5"
+    assert mapped["price"] == str(average or 2.4)
+    assert mapped["avgPrice"] == str(average or 2.4)
+    assert mapped["executionAverage"] == (str(average) if average else None)
     assert mapped["origQty"] == "12.0"
     assert mapped["executedQty"] == "12.0"
 
@@ -1296,7 +1298,7 @@ async def test_bybit_broker_id_injection(monkeypatch):
         # 2. Verify POST sign request includes Referer
         signed_req = executor._exchange.sign(
             "v5/order/create",
-            api="private",
+            api=["private"],
             method="POST",
             params={"category": "linear"},
         )

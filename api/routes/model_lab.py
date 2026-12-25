@@ -1,7 +1,6 @@
 import json
 import logging
-import os
-from pathlib import Path
+import asyncio
 from typing import List
 
 import redis.asyncio as redis
@@ -19,6 +18,8 @@ from ..dependencies import (
 from ..redis_client import get_redis_client
 from ..plans import plans_config
 from api.celery_app import celery_app
+from api.cloud_routes import queue_cloud_workload
+from bot_module.cloud_artifacts import delete_artifact, open_artifact
 
 logger = logging.getLogger(__name__)
 
@@ -59,24 +60,37 @@ def create_model_lab_router() -> APIRouter:
             )
             await db.flush()
 
-            task = celery_app.send_task(
+            task_id = await queue_cloud_workload(
+                db,
+                current_user,
+                redis_client,
                 "tasks.generate_dataset",
-                args=[db_run.id, current_user.id],
-                priority=priority,
+                {"run_id": str(db_run.id)},
+                priority,
+                commit=False,
             )
-            await increment_concurrent_task_counter(current_user.id, redis_client)
+            if task_id is None:
+                task_id = celery_app.send_task(
+                    "tasks.generate_dataset",
+                    args=[db_run.id, current_user.id],
+                    priority=priority,
+                ).id
+                await increment_concurrent_task_counter(current_user.id, redis_client)
 
-            db_run.celery_task_id = task.id
+            db_run.celery_task_id = task_id
             await db.commit()
             await db.refresh(db_run)
 
             logger.info(
                 "Dataset generation task %s queued for run %s with priority %s",
-                task.id,
+                task_id,
                 db_run.id,
                 priority,
             )
             return db_run
+        except HTTPException:
+            await db.rollback()
+            raise
         except Exception as e:
             logger.error(
                 "Failed to create dataset generation task: %s", e, exc_info=True
@@ -121,10 +135,9 @@ def create_model_lab_router() -> APIRouter:
 
         if db_run.file_path:
             try:
-                file_to_delete = Path(db_run.file_path)
-                if file_to_delete.exists():
-                    os.remove(file_to_delete)
-                    logger.info("Deleted dataset file: %s", file_to_delete)
+                await asyncio.to_thread(
+                    delete_artifact, db_run.file_path, current_user.id
+                )
             except Exception as e:
                 logger.error("Error deleting dataset file %s: %s", db_run.file_path, e)
 
@@ -164,20 +177,30 @@ def create_model_lab_router() -> APIRouter:
             )
             await db.flush()
 
-            task = celery_app.send_task(
+            task_id = await queue_cloud_workload(
+                db,
+                current_user,
+                redis_client,
                 "tasks.train_model",
-                args=[db_run.id, current_user.id],
-                priority=priority,
+                {"run_id": str(db_run.id)},
+                priority,
+                commit=False,
             )
-            await increment_concurrent_task_counter(current_user.id, redis_client)
+            if task_id is None:
+                task_id = celery_app.send_task(
+                    "tasks.train_model",
+                    args=[db_run.id, current_user.id],
+                    priority=priority,
+                ).id
+                await increment_concurrent_task_counter(current_user.id, redis_client)
 
-            db_run.celery_task_id = task.id
+            db_run.celery_task_id = task_id
             await db.commit()
             await db.refresh(db_run)
 
             logger.info(
                 "Model training task %s queued for run %s with priority %s",
-                task.id,
+                task_id,
                 db_run.id,
                 priority,
             )
@@ -223,22 +246,36 @@ def create_model_lab_router() -> APIRouter:
                 detail="Training report is not available for this run.",
             )
 
-        report_path = Path(db_run.report_path)
-        if not report_path.exists():
-            logger.error(
-                "Report file not found at path: %s for run_id: %s", report_path, run_id
-            )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Report file is missing.",
-            )
-
         try:
-            with open(report_path, "r") as f:
-                report_data = json.load(f)
+
+            def read_report():
+                with open_artifact(
+                    db_run.report_path, current_user.id, max_bytes=32 * 1024**2
+                ) as path:
+                    if path.suffix == ".csv":
+                        import csv
+
+                        with path.open(encoding="utf-8", newline="") as stream:
+                            metrics = next(csv.DictReader(stream), None)
+                        if not metrics:
+                            raise ValueError("Empty batch training report")
+                        return {
+                            "timestamp_utc": (
+                                db_run.completed_at or db_run.created_at
+                            ).isoformat(),
+                            "model_save_path": db_run.model_path or "",
+                            "total_steps": int(metrics.pop("total_steps", 0)),
+                            "active_features_list": json.loads(
+                                metrics.pop("active_features", "[]")
+                            ),
+                            "final_metrics": metrics,
+                        }
+                    return json.loads(path.read_text(encoding="utf-8"))
+
+            report_data = await asyncio.to_thread(read_report)
             return schemas.ModelTrainingReport(**report_data)
-        except (json.JSONDecodeError, FileNotFoundError) as e:
-            logger.error("Failed to read or parse report file %s: %s", report_path, e)
+        except Exception:
+            logger.exception("Failed to load training report for run %s", run_id)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to load training report.",
@@ -259,10 +296,9 @@ def create_model_lab_router() -> APIRouter:
         for file_str_path in [db_run.model_path, db_run.report_path]:
             if file_str_path:
                 try:
-                    file = Path(file_str_path)
-                    if file.exists():
-                        os.remove(file)
-                        logger.info("Deleted training artifact: %s", file)
+                    await asyncio.to_thread(
+                        delete_artifact, file_str_path, current_user.id
+                    )
                 except Exception as e:
                     logger.error(
                         "Error deleting artifact file %s: %s", file_str_path, e

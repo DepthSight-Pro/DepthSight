@@ -1,0 +1,116 @@
+{
+  "type": "user_transaction",
+  "hash": "0xf9a152d70370d6f15c00d326df8164e2f20170daf652bdf5d7fa9dd6e25a4d45",
+  "version": "8644370086",
+  "timestamp": "1798163034748957",
+  "success": true,
+  "events": [
+    [
+      4,
+      {
+        "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::perp_positions::TradeEvent",
+        "data": {
+          "__variant__": "V2",
+          "account": "0x92d71abc2f4273d90866533a951816c0e2b6492f26b234faa5b4eebfb3f81d41",
+          "action": {
+            "__variant__": "CloseLong"
+          },
+          "builder_code": {
+            "vec": []
+          },
+          "client_order_id": {
+            "vec": []
+          },
+          "counter_party_account": "0xd6b4dccb59e8c9bd451e2e7d935039bef1e6de51ffbab2f77b1e9de73996b301",
+          "fee": "959",
+          "fee_distribution": {
+            "__variant__": "RegularTrade_V1",
+            "balance_type": {
+              "__variant__": "Isolated",
+              "account": "0x92d71abc2f4273d90866533a951816c0e2b6492f26b234faa5b4eebfb3f81d41",
+              "market": {
+                "inner": "0xe20f26fa09b7bde2c735d897379d93adc3ccd330120a05e760b3fa45bcaeb284"
+              }
+            },
+            "builder_or_referrer_fees": {
+              "vec": []
+            },
+            "position_fee_delta": "959",
+            "treasury_fee_delta": "-959"
+          },
+          "fill_id": "129571301971948847928982270115841",
+          "is_taker": true,
+          "market": {
+            "inner": "0xe20f26fa09b7bde2c735d897379d93adc3ccd330120a05e760b3fa45bcaeb284"
+          },
+          "order_id": {
+            "vec": [
+              {
+                "order_id": "170141591643962505925244049255779270656"
+              }
+            ]
+          },
+          "price": "274230000",
+          "realized_funding_cost": "0",
+          "realized_pnl": "-1203",
+          "size": "100000",
+          "source": {
+            "__variant__": "OrderFill"
+          }
+        }
+      }
+    ],
+    [
+      7,
+      {
+        "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::perp_positions::TradeEvent",
+        "data": {
+          "__variant__": "V2",
+          "account": "0xd6b4dccb59e8c9bd451e2e7d935039bef1e6de51ffbab2f77b1e9de73996b301",
+          "action": {
+            "__variant__": "CloseShort"
+          },
+          "builder_code": {
+            "vec": []
+          },
+          "client_order_id": {
+            "vec": []
+          },
+          "counter_party_account": "0x92d71abc2f4273d90866533a951816c0e2b6492f26b234faa5b4eebfb3f81d41",
+          "fee": "0",
+          "fee_distribution": {
+            "__variant__": "RegularTrade_V1",
+            "balance_type": {
+              "__variant__": "Cross",
+              "account": "0xd6b4dccb59e8c9bd451e2e7d935039bef1e6de51ffbab2f77b1e9de73996b301"
+            },
+            "builder_or_referrer_fees": {
+              "vec": []
+            },
+            "position_fee_delta": "0",
+            "treasury_fee_delta": "0"
+          },
+          "fill_id": "129571301971948847928982270115841",
+          "is_taker": false,
+          "market": {
+            "inner": "0xe20f26fa09b7bde2c735d897379d93adc3ccd330120a05e760b3fa45bcaeb284"
+          },
+          "order_id": {
+            "vec": [
+              {
+                "order_id": "170141591643962509333009746176012976128"
+              }
+            ]
+          },
+          "price": "274230000",
+          "realized_funding_cost": "200",
+          "realized_pnl": "-1609",
+          "size": "100000",
+          "source": {
+            "__variant__": "OrderFill"
+          }
+        }
+      }
+    ]
+  ]
+}

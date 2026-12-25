@@ -2,6 +2,11 @@
 
 import os
 import sys
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+from optuna.trial import FixedTrial
 
 # Ensure bot_module is in python path
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -13,7 +18,62 @@ from bot_module.trainer import (  # noqa: E402
     _scan_strategy_params,
     _inject_params_to_strategy,
     _is_heavy_strategy,
+    _optuna_objective_global,
+    Trainer,
 )
+
+
+@pytest.mark.parametrize(
+    "trade_kpis",
+    [
+        {"total_trades": 2.0, "trades": [{"pnl": 1}, {"pnl": 2}]},
+        {"trades": 2},
+    ],
+)
+def test_objective_accepts_turbo_trade_log_and_precision_trade_count(
+    monkeypatch, trade_kpis
+):
+    from bot_module import trainer
+    from bot_module import fast_vector_backtester
+
+    def engine(**kwargs):
+        return SimpleNamespace(run=lambda: {"total_pnl": 3.0, **trade_kpis})
+
+    def precision_engine(*, backtest_risk_params, risk_params, **kwargs):
+        assert backtest_risk_params == risk_params
+        return engine(**kwargs)
+
+    monkeypatch.setattr(
+        Trainer,
+        "_is_config_based_strategy_params",
+        staticmethod(lambda _: "total_trades" in trade_kpis),
+    )
+    monkeypatch.setattr(
+        Trainer,
+        "_normalize_strategy_config_for_requirements",
+        staticmethod(lambda cfg: cfg),
+    )
+    monkeypatch.setattr(fast_vector_backtester, "FastVectorBacktester", engine)
+    monkeypatch.setattr(trainer, "DepthSightBacktester", precision_engine)
+
+    assert (
+        _optuna_objective_global(
+            FixedTrial({}, number=1),
+            params={},
+            strategy_name="fixture",
+            symbol="TESTUSDT",
+            historical_data={"kline_1m": pd.DataFrame({"close": [100.0]})},
+            initial_balance=1000.0,
+            base_config={},
+            exchange_info_all_symbols={},
+            min_trades_required=2,
+            backtester_execution_config={},
+            strategy_defaults_all={},
+            optuna_study_config={"metric_name": "total_pnl"},
+            actual_start_dt_for_backtest=None,
+        )
+        == 3.0
+    )
 
 
 def test_scan_strategy_params():

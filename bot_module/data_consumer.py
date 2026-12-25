@@ -14,7 +14,7 @@ from websockets.exceptions import (
     InvalidURI,
 )
 from typing import List, Dict, Any, Optional, Set, Tuple, TYPE_CHECKING
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 import pandas_ta as ta  # noqa: F401  # Imported for DataFrame .ta accessor side-effect
@@ -94,6 +94,13 @@ _global_history_backfill_attempts: Dict[str, float] = {}
 # (snapshot, live payload, download). Powers the freshness watchdog and the
 # silent-key diagnostics.
 _global_kline_last_update: Dict[str, float] = {}
+# Native closed-bar delivery is monotonic per exact stream, across reconnects
+# and Redis subscriber redelivery (not merely while a handler is in flight).
+_global_native_closed_candles: Dict[str, int] = {}
+# Bounded replay identity cache; preserve the separate five-minute tape
+# history, and never scan that entire tape for every trade.
+_NATIVE_TRADE_ID_LIMIT = 16384
+_global_native_trade_ids: Dict[str, OrderedDict] = defaultdict(OrderedDict)
 
 
 def _note_kline_update(cache_key: str) -> None:
@@ -235,6 +242,52 @@ def _trade_cache_key(
     return (
         f"{exchange}:{_normalize_market_type_for_cache(market_type)}:{symbol.upper()}"
     )
+
+
+def _is_native_market_exchange(exchange_id: str) -> bool:
+    return str(exchange_id).lower().removesuffix("_testnet") in {"risex", "decibel"}
+
+
+def _pair_state_cache_key(
+    symbol: str, exchange_id: str, market_type: Optional[str]
+) -> str:
+    # Keep the legacy CEX key unchanged, but never publish native observations
+    # into it: identical UI symbols represent different venue instruments.
+    if _is_native_market_exchange(exchange_id):
+        return _trade_cache_key(symbol, exchange_id, market_type)
+    return symbol.upper()
+
+
+def _depth_cache_key(symbol: str, exchange_id: str, market_type: Optional[str]) -> str:
+    if _is_native_market_exchange(exchange_id):
+        return _trade_cache_key(symbol, exchange_id, market_type)
+    normalized = _normalize_market_type_for_cache(market_type)
+    market = "futures" if "futures" in normalized else normalized
+    return f"{symbol.upper()}_{market}"
+
+
+def _record_native_last_price(
+    state: Dict[str, Any], price: float, at_ms: int, priority: int
+) -> None:
+    """Do not let old HTF chart polls replace newer same-venue prices."""
+    if not math.isfinite(price) or price <= 0 or at_ms <= 0:
+        return
+    stamp = (at_ms, priority)
+    if stamp >= tuple(state.get("_native_last_price_stamp", (0, 0))):
+        state["_native_last_price_stamp"] = stamp
+        state["last_price"] = price
+
+
+def _record_native_candle_price(
+    state: Dict[str, Any], candle: tuple, timeframe: str, observed_at_ms: int
+) -> None:
+    minutes = parse_timeframe_minutes(timeframe)
+    if minutes:
+        # REST history is already closed. A forming WS candle is at most
+        # as new as the actual observation time. Trades win exact-time ties;
+        # shorter candle frames win chart ties.
+        at_ms = min(candle[0] + minutes * 60_000, observed_at_ms)
+        _record_native_last_price(state, float(candle[4]), at_ms, 1_000_000 // minutes)
 
 
 def _market_data_redis_event_channel(stream_key: str) -> str:
@@ -472,6 +525,13 @@ class DataConsumer:
         )
         return self._market_executors.get(normalized) or self._executor
 
+    def _stream_exchange_id(self, market_type: str) -> str:
+        executor = self._executor_for_market(market_type)
+        exchange_id = getattr(executor, "exchange_id", "binance")
+        if getattr(executor, "sandbox", False) and not exchange_id.endswith("_testnet"):
+            return f"{exchange_id}_testnet"
+        return exchange_id
+
     async def start(self):
         if self._running:
             logger.warning("DataConsumer is already running.")
@@ -499,6 +559,8 @@ class DataConsumer:
         logger.info(f"Symbol source mode: {source_mode}")
 
         if source_mode == "MAIN_APP":
+            if not config.SCREENER_BACKGROUND_ENABLED:
+                return
             if (
                 websockets
                 and self._main_app_ws_url
@@ -842,7 +904,11 @@ class DataConsumer:
 
         if not data_list or (min_candles is not None and len(data_list) < min_candles):
             legacy_cache_key = f"{symbol.upper()}:{timeframe}"
-            if not data_list and legacy_cache_key != cache_key:
+            if (
+                not data_list
+                and legacy_cache_key != cache_key
+                and not _is_native_market_exchange(exchange_id)
+            ):
                 async with _global_cache_lock:
                     cache_deque = _global_kline_cache.get(legacy_cache_key)
                     if cache_deque:
@@ -954,7 +1020,12 @@ class DataConsumer:
         if market_type_for_cache_lookup == "futures_usdtm":
             market_type_for_cache_lookup = "futures"
 
-        cache_key = f"{uc_symbol}_{market_type_for_cache_lookup}"
+        exchange_id = self._stream_exchange_id(market_type_for_cache_lookup)
+        cache_key = (
+            _depth_cache_key(uc_symbol, exchange_id, market_type_for_cache_lookup)
+            if _is_native_market_exchange(exchange_id)
+            else f"{uc_symbol}_{market_type_for_cache_lookup}"
+        )
 
         log_prefix = f"[GetLatestDepth:{symbol}(uc:{uc_symbol},mkt_req:{market_type_requested},mkt_key_lookup:{market_type_for_cache_lookup})->CacheKey:'{cache_key}']"
 
@@ -1063,12 +1134,28 @@ class DataConsumer:
                 uc_symbol, exchange_id, market_type or self._effective_market_type()
             )
         )
-        if not trade_deque:
+        if not trade_deque and not _is_native_market_exchange(exchange_id):
             trade_deque = _global_agg_trade_deques.get(uc_symbol)
 
+        native = _is_native_market_exchange(exchange_id)
         if trade_deque and len(trade_deque) > 0:
             # Copy raw rows first, then offload DataFrame construction from the event loop.
-            trades_list = list(trade_deque)[-limit:]
+            if native:
+                now_ms = int(time.time() * 1000)
+                last_ms = trade_deque[-1].get("T")
+                if (
+                    type(last_ms) is not int
+                    or not -1000 <= now_ms - last_ms < max(TAPE_METRIC_WINDOWS) * 1000
+                ):
+                    return None
+                cutoff = now_ms - self.agg_trade_maxlen_seconds * 1000
+                trades_list = [
+                    row
+                    for row in list(trade_deque)[-limit:]
+                    if type(row.get("T")) is int and cutoff <= row["T"] <= now_ms + 1000
+                ]
+            else:
+                trades_list = list(trade_deque)[-limit:]
             if trades_list:
                 try:
                     df = await asyncio.to_thread(
@@ -1096,6 +1183,12 @@ class DataConsumer:
             df = self._open_interest_cache.get(symbol.upper())
             if df is not None and not df.empty:
                 return df.iloc[-limit:].copy()
+            elif _is_native_market_exchange(
+                self._stream_exchange_id(self._effective_market_type())
+            ):
+                # No verified historical OI feed is implemented for these venues.
+                # An ascending synthetic series would satisfy an OI change block.
+                return None
             else:
                 # Create a dummy dataframe
                 data = {
@@ -1237,6 +1330,16 @@ class DataConsumer:
                 executor_for_market, "sandbox", False
             ) and not exchange_id.endswith("_testnet"):
                 exchange_id = f"{exchange_id}_testnet"
+
+            native_supports = getattr(
+                executor_for_market, "supports_public_stream", None
+            )
+            if _is_native_market_exchange(exchange_id) and (
+                market_type_sub != "futures_usdtm"
+                or native_supports is None
+                or not native_supports(data_type_key)
+            ):
+                continue
 
             if data_type_key == "depth":
                 stream_suffix = getattr(config, "BINANCE_DEPTH_STREAM_NAME", "@depth")
@@ -1454,6 +1557,24 @@ class DataConsumer:
     async def _handle_redis_market_payload(self, message: Dict[str, Any]) -> None:
         if not isinstance(message, dict):
             return
+        market_type = message.get("market_type") or self._effective_market_type()
+        exchange_id = message.get("exchange_id") or "binance"
+        expected_exchange = self._stream_exchange_id(market_type)
+        if _is_native_market_exchange(expected_exchange) or _is_native_market_exchange(
+            exchange_id
+        ):
+            spec = self._redis_market_stream_specs.get(
+                str(message.get("stream_key") or "")
+            )
+            if (
+                exchange_id != expected_exchange
+                or not spec
+                or any(
+                    message.get(key) != spec.get(key)
+                    for key in ("exchange_id", "market_type", "symbol", "data_type_key")
+                )
+            ):
+                return
         if message.get("type") == "indicator_update":
             await self._apply_pair_state_update(message)
             return
@@ -1502,8 +1623,56 @@ class DataConsumer:
                 clean_updates[str(key)] = value
         if not clean_updates:
             return False
+        market_type = message.get("market_type") or self._effective_market_type()
+        exchange_id = message.get("exchange_id") or self._stream_exchange_id(
+            market_type
+        )
+        pair_key = _pair_state_cache_key(symbol, exchange_id, market_type)
+        if _is_native_market_exchange(exchange_id):
+            data_type = str(message.get("data_type_key") or "")
+            async with _global_pairs_lock:
+                state = _global_active_pairs[pair_key]
+                if data_type == "aggTrade":
+                    tape_ms = updates.get("_native_tape_asof_ms")
+                    now_ms = int(time.time() * 1000)
+                    metrics = {
+                        key: value
+                        for key, value in clean_updates.items()
+                        if key.startswith("tape_")
+                        and isinstance(value, (int, float))
+                        and math.isfinite(value)
+                    }
+                    if (
+                        type(tape_ms) is int
+                        and metrics
+                        and now_ms - self.agg_trade_maxlen_seconds * 1000
+                        <= tape_ms
+                        <= now_ms + 1000
+                        and tape_ms >= state.get("_native_tape_asof_ms", 0)
+                    ):
+                        state.update(metrics)
+                        state["_native_tape_asof_ms"] = tape_ms
+                if data_type.startswith("kline_"):
+                    timeframe = data_type[6:]
+                    bar_ms = message.get("indicator_bar_ms")
+                    frames = state.setdefault("_native_indicator_frames", {})
+                    frame_times = state.setdefault("_native_indicator_frame_ms", {})
+                    source = message.get("indicators") or {}
+                    if (
+                        type(bar_ms) is int
+                        and bar_ms > 0
+                        and bar_ms >= frame_times.get(timeframe, 0)
+                        and isinstance(source, dict)
+                    ):
+                        frames[timeframe] = {
+                            key: value
+                            for key, value in source.items()
+                            if isinstance(value, (int, float)) and math.isfinite(value)
+                        }
+                        frame_times[timeframe] = bar_ms
+            return True
         async with _global_pairs_lock:
-            _global_active_pairs[symbol].update(clean_updates)
+            _global_active_pairs[pair_key].update(clean_updates)
         async with self._pairs_lock:
             local_pair_state = self._active_pairs.get(symbol, {})
             local_pair_state.update(clean_updates)
@@ -1526,6 +1695,33 @@ class DataConsumer:
         except (TypeError, json.JSONDecodeError):
             logger.warning("[RedisMarketData] Invalid snapshot JSON for %s", stream_key)
             return False
+        expected_exchange = spec.get("exchange_id")
+        if _is_native_market_exchange(expected_exchange) or _is_native_market_exchange(
+            snapshot.get("exchange_id") if isinstance(snapshot, dict) else ""
+        ):
+            if not isinstance(snapshot, dict) or any(
+                snapshot.get(field) != spec.get(field)
+                for field in (
+                    "stream_key",
+                    "exchange_id",
+                    "market_type",
+                    "data_type_key",
+                    "symbol",
+                )
+            ):
+                return False
+            executor = self._executor_for_market(spec.get("market_type"))
+            supports = getattr(executor, "supports_public_stream", None)
+            if supports is None or not supports(spec.get("data_type_key")):
+                return False
+            created = snapshot.get("created_at_ms")
+            now = int(time.time() * 1000)
+            ttl_ms = (
+                int(getattr(config, "MARKET_DATA_REDIS_SNAPSHOT_TTL_SECONDS", 3600))
+                * 1000
+            )
+            if type(created) is not int or not now - ttl_ms <= created <= now + 3000:
+                return False
         return await self._apply_market_snapshot(snapshot)
 
     async def _wait_for_market_snapshot_from_redis(self, spec: Dict[str, Any]) -> bool:
@@ -1551,6 +1747,20 @@ class DataConsumer:
         exchange_id = snapshot.get("exchange_id") or "binance"
         if not data_type_key or not symbol:
             return False
+        expected_exchange = self._stream_exchange_id(
+            market_type or self._effective_market_type()
+        )
+        if _is_native_market_exchange(expected_exchange) or _is_native_market_exchange(
+            exchange_id
+        ):
+            if (
+                exchange_id != expected_exchange
+                or _normalize_market_type_for_cache(market_type) != "futures_usdtm"
+            ):
+                return False
+            if data_type_key == "open_interest":
+                return False
+        pair_key = _pair_state_cache_key(symbol, exchange_id, market_type)
 
         async with _global_cache_lock:
             if data_type_key.startswith("kline_"):
@@ -1598,10 +1808,30 @@ class DataConsumer:
                             )
                             return False
                 cache_deque = _global_kline_cache[cache_key]
+                if _is_native_market_exchange(exchange_id):
+                    if (
+                        any(a[0] >= b[0] for a, b in zip(rows, rows[1:]))
+                        or any(
+                            not all(math.isfinite(v) for v in row[1:])
+                            or not 0
+                            < row[3]
+                            <= min(row[1], row[4])
+                            <= max(row[1], row[4])
+                            <= row[2]
+                            or row[5] < 0
+                            for row in rows
+                        )
+                        or (cache_deque and rows[-1][0] < cache_deque[-1][0])
+                    ):
+                        return False
+                    # Preserve fresher local live observations of equal bars.
+                    merged = {row[0]: row for row in rows}
+                    merged.update({row[0]: row for row in cache_deque})
+                    rows = [merged[key] for key in sorted(merged)]
                 cache_deque.clear()
                 cache_deque.extend(rows)
                 _global_kline_df_cache[cache_key] = (
-                    _build_kline_dataframe_from_cache_rows(rows)
+                    _build_kline_dataframe_from_cache_rows(list(cache_deque))
                 )
                 _note_kline_update(cache_key)
                 legacy_cache_key = f"{exchange_id}:{symbol}:{timeframe}"
@@ -1615,12 +1845,26 @@ class DataConsumer:
                 _global_history_loaded_keys.add(cache_key)
                 _global_history_loaded_keys.add(legacy_cache_key)
                 async with _global_pairs_lock:
-                    _global_active_pairs[symbol]["last_price"] = float(rows[-1][4])
+                    pair_state = _global_active_pairs[pair_key]
+                    if _is_native_market_exchange(exchange_id):
+                        origin_ms = snapshot.get("created_at_ms")
+                        if type(origin_ms) is not int:
+                            origin_ms = int(time.time() * 1000)
+                        _record_native_candle_price(
+                            pair_state, rows[-1], timeframe, origin_ms
+                        )
+                    else:
+                        pair_state["last_price"] = float(rows[-1][4])
                 await self._apply_pair_state_update(
                     {
                         "type": "indicator_update",
                         "symbol": symbol,
+                        "exchange_id": exchange_id,
+                        "market_type": market_type,
+                        "data_type_key": data_type_key,
                         "pair_state": snapshot.get("pair_state") or {},
+                        "indicators": snapshot.get("indicators") or {},
+                        "indicator_bar_ms": snapshot.get("indicator_bar_ms"),
                     }
                 )
                 return True
@@ -1633,17 +1877,56 @@ class DataConsumer:
                     return False
                 trade_key = _trade_cache_key(symbol, exchange_id, market_type)
                 trade_deque = _global_agg_trade_deques[trade_key]
+                if _is_native_market_exchange(exchange_id):
+                    ids = [row.get("a") for row in rows]
+                    stamps = [row.get("T") for row in rows]
+                    if (
+                        any(not isinstance(a, str) or not a for a in ids)
+                        or len(set(ids)) != len(ids)
+                        or any(type(t) is not int or t <= 0 for t in stamps)
+                        or any(a > b for a, b in zip(stamps, stamps[1:]))
+                        or (trade_deque and stamps[-1] < trade_deque[-1]["T"])
+                    ):
+                        return False
+                    try:
+                        if any(
+                            not all(
+                                math.isfinite(float(row[k])) and float(row[k]) > 0
+                                for k in ("p", "q")
+                            )
+                            or type(row["m"]) is not bool
+                            for row in rows
+                        ):
+                            return False
+                    except (KeyError, ValueError, TypeError):
+                        return False
                 trade_deque.clear()
                 trade_deque.extend(rows)
-                legacy_deque = _global_agg_trade_deques[symbol]
-                legacy_deque.clear()
-                legacy_deque.extend(rows)
+                if _is_native_market_exchange(exchange_id):
+                    replay_ids = _global_native_trade_ids[trade_key]
+                    replay_ids.clear()
+                    replay_ids.update(
+                        (row["a"], row["T"]) for row in rows[-_NATIVE_TRADE_ID_LIMIT:]
+                    )
+                else:
+                    legacy_deque = _global_agg_trade_deques[symbol]
+                    legacy_deque.clear()
+                    legacy_deque.extend(rows)
                 async with _global_pairs_lock:
-                    _global_active_pairs[symbol]["last_price"] = float(rows[-1]["p"])
+                    pair_state = _global_active_pairs[pair_key]
+                    if _is_native_market_exchange(exchange_id):
+                        _record_native_last_price(
+                            pair_state, float(rows[-1]["p"]), rows[-1]["T"], 2_000_000
+                        )
+                    else:
+                        pair_state["last_price"] = float(rows[-1]["p"])
                 await self._apply_pair_state_update(
                     {
                         "type": "indicator_update",
                         "symbol": symbol,
+                        "exchange_id": exchange_id,
+                        "market_type": market_type,
+                        "data_type_key": data_type_key,
                         "pair_state": snapshot.get("pair_state") or {},
                     }
                 )
@@ -1658,13 +1941,26 @@ class DataConsumer:
                 if "futures" in str(market_type or "")
                 else str(market_type or self._effective_market_type()).lower()
             )
-            self._latest_depth_cache[f"{symbol}_{market_type_for_cache}"] = (
-                snapshot_payload
-            )
+            depth_key = _depth_cache_key(symbol, exchange_id, market_type_for_cache)
+            if _is_native_market_exchange(exchange_id):
+                event_ms = snapshot_payload.get("event_time_ms")
+                prior = self._latest_depth_cache.get(depth_key, {}).get(
+                    "event_time_ms", 0
+                )
+                if (
+                    type(event_ms) is not int
+                    or event_ms <= 0
+                    or event_ms > int(time.time() * 1000) + 3000
+                    or event_ms < prior
+                ):
+                    return False
+            self._latest_depth_cache[depth_key] = snapshot_payload
             await self._apply_pair_state_update(
                 {
                     "type": "indicator_update",
                     "symbol": symbol,
+                    "exchange_id": exchange_id,
+                    "market_type": market_type,
                     "pair_state": snapshot.get("pair_state") or {},
                 }
             )
@@ -1684,6 +1980,8 @@ class DataConsumer:
                     {
                         "type": "indicator_update",
                         "symbol": symbol,
+                        "exchange_id": exchange_id,
+                        "market_type": market_type,
                         "pair_state": snapshot.get("pair_state") or {},
                     }
                 )
@@ -1909,14 +2207,21 @@ class DataConsumer:
 
         for market_type_sub in markets_to_subscribe:
             executor_for_market = self._executor_for_market(market_type_sub)
-            exchange_id = (
-                getattr(executor_for_market, "exchange_id", "binance")
-                if executor_for_market
-                else "binance"
+            exchange_id = self._stream_exchange_id(market_type_sub)
+            native_supports = getattr(
+                executor_for_market, "supports_public_stream", None
             )
-            if getattr(executor_for_market, "sandbox", False):
-                if not exchange_id.endswith("_testnet"):
-                    exchange_id = f"{exchange_id}_testnet"
+            if native_supports is not None and (
+                market_type_sub != "futures_usdtm" or not native_supports(data_type_key)
+            ):
+                logger.warning(
+                    "%s %s stream unavailable for %s/%s",
+                    log_prefix,
+                    data_type_key,
+                    exchange_id,
+                    market_type_sub,
+                )
+                continue
             is_binance = exchange_id.startswith("binance")
             valid_symbols = await self._get_valid_symbols_from_exchange_info(
                 market_type_sub
@@ -2082,6 +2387,15 @@ class DataConsumer:
         Returns:
             bool: True if history was successfully loaded (or was loaded previously), False in case of error.
         """
+        actual_exchange = self._stream_exchange_id(market_type)
+        if _is_native_market_exchange(actual_exchange):
+            if data_type_key == "open_interest":
+                return False
+            if exchange_id in ("binance", "", None):
+                exchange_id = actual_exchange
+            if exchange_id != actual_exchange:
+                return False
+
         if self._market_data_mode == "redis" and not force:
             # Verified fast path (NOT a blind skip): service snapshots + live
             # flow own freshness. A stale or thin cache falls through to REST
@@ -2095,6 +2409,12 @@ class DataConsumer:
                     f"{exchange_id}:{symbol_uc}:{timeframe}",
                     f"{symbol_uc}:{timeframe}",
                 }
+                if _is_native_market_exchange(actual_exchange):
+                    probe_keys = {
+                        _kline_cache_key(
+                            symbol_uc, timeframe, actual_exchange, market_type
+                        )
+                    }
                 for probe_key in probe_keys:
                     probe_df = _global_kline_df_cache.get(probe_key)
                     if probe_df is None:
@@ -2335,11 +2655,51 @@ class DataConsumer:
         We use the global cache for multi-user mode.
         """
         uc_symbol = symbol.upper()
+        market_type = self._effective_market_type()
+        pair_key = _pair_state_cache_key(
+            uc_symbol, self._stream_exchange_id(market_type), market_type
+        )
         async with _global_pairs_lock:
-            if uc_symbol in _global_active_pairs:
-                result = _global_active_pairs[uc_symbol].copy()
+            if pair_key in _global_active_pairs:
+                result = _global_active_pairs[pair_key].copy()
                 # IMPORTANT: Add symbol to the result, as the strategy expects it!
                 result["symbol"] = uc_symbol
+                if _is_native_market_exchange(self._stream_exchange_id(market_type)):
+                    result["market_data_exchange"] = self._stream_exchange_id(
+                        market_type
+                    )
+                    frames = {
+                        tf: dict(values)
+                        for tf, values in result.get(
+                            "_native_indicator_frames", {}
+                        ).items()
+                    }
+                    result["_native_indicator_frames"] = frames
+                    result.pop("_native_indicator_frame_ms", None)
+                    result.pop("_native_last_price_stamp", None)
+                    result.update(frames.get("1m", {}))
+                    asof = result.pop("_native_tape_asof_ms", None)
+                    trade_deque = _global_agg_trade_deques.get(pair_key)
+                    latest_trade = trade_deque[-1].get("T") if trade_deque else None
+                    age_ms = (
+                        int(time.time() * 1000) - asof if type(asof) is int else None
+                    )
+                    # A silent/disconnected tape feed is not evidence of a
+                    # zero-volume window. Hide derived values once their real
+                    # source observation expires; strategy blocks already
+                    # fail closed when live metrics are absent.
+                    for key in list(result):
+                        if not key.startswith("tape_"):
+                            continue
+                        window = re.search(r"_(\d+)s(?:_|$)", key)
+                        if (
+                            age_ms is None
+                            or not window
+                            or type(latest_trade) is not int
+                            or latest_trade < asof
+                            or not -1000 <= age_ms < int(window.group(1)) * 1000
+                        ):
+                            result.pop(key, None)
                 return result
         return None
 
@@ -2377,7 +2737,7 @@ class DataConsumer:
         trade_deque = _global_agg_trade_deques.get(
             _trade_cache_key(uc_symbol, exchange_id, market)
         )
-        if not trade_deque:
+        if not trade_deque and not _is_native_market_exchange(exchange_id):
             trade_deque = _global_agg_trade_deques.get(uc_symbol)
         if trade_deque:
             try:
@@ -2513,8 +2873,22 @@ class DataConsumer:
                 is_binance = exchange_id.startswith("binance")
                 if not is_binance and hasattr(executor_for_market, "fetch_ohlcv"):
                     since_ms = int(start_dt.timestamp() * 1000)
+                    limit = 1000
+                    history_options = {}
+                    if _is_native_market_exchange(exchange_id):
+                        minutes = parse_timeframe_minutes(timeframe)
+                        if minutes:
+                            interval_ms = minutes * 60_000
+                            end_ms = int(end_dt.timestamp() * 1000)
+                            open_candle_ms = end_ms - end_ms % interval_ms
+                            since_ms = open_candle_ms - limit * interval_ms
+                            history_options["params"] = {"endTime": open_candle_ms - 1}
                     ohlcv_rows = await executor_for_market.fetch_ohlcv(
-                        symbol_uc, timeframe, since=since_ms, limit=1000
+                        symbol_uc,
+                        timeframe,
+                        since=since_ms,
+                        limit=limit,
+                        **history_options,
                     )
                     historical_candles_tuples = []
                     for row in ohlcv_rows or []:
@@ -2690,12 +3064,7 @@ class DataConsumer:
                 stream_part = f"{lc_symbol}{stream_suffix}"
                 # Try both formats for unsubscription
                 stream_ids_to_stop.append(f"{stream_part}:{mkt_type}")
-                executor_for_mkt = self._executor_for_market(mkt_type)
-                mkt_exchange_id = (
-                    getattr(executor_for_mkt, "exchange_id", "binance")
-                    if executor_for_mkt
-                    else "binance"
-                )
+                mkt_exchange_id = self._stream_exchange_id(mkt_type)
                 stream_ids_to_stop.append(f"{mkt_exchange_id}:{mkt_type}:{stream_part}")
 
         elif (
@@ -2715,12 +3084,7 @@ class DataConsumer:
             stream_part = f"{lc_symbol}{stream_suffix}"
             # For these types, unsubscription occurs only from the main market
             stream_ids_to_stop.append(f"{stream_part}:{target_market_type}")
-            executor_for_mkt = self._executor_for_market(target_market_type)
-            mkt_exchange_id = (
-                getattr(executor_for_mkt, "exchange_id", "binance")
-                if executor_for_mkt
-                else "binance"
-            )
+            mkt_exchange_id = self._stream_exchange_id(target_market_type)
             stream_ids_to_stop.append(
                 f"{mkt_exchange_id}:{target_market_type}:{stream_part}"
             )
@@ -2841,15 +3205,7 @@ class DataConsumer:
         # Clearing caches
         if data_type_key.startswith("kline_"):
             timeframe = data_type_key.split("_", 1)[1]
-            executor_for_mkt = self._executor_for_market(target_market_type)
-            mkt_exchange_id = (
-                getattr(executor_for_mkt, "exchange_id", "binance")
-                if executor_for_mkt
-                else "binance"
-            )
-            if getattr(executor_for_mkt, "sandbox", False):
-                if not mkt_exchange_id.endswith("_testnet"):
-                    mkt_exchange_id = f"{mkt_exchange_id}_testnet"
+            mkt_exchange_id = self._stream_exchange_id(target_market_type)
             cache_key = _kline_cache_key(
                 uc_symbol, timeframe, mkt_exchange_id, target_market_type
             )
@@ -2967,9 +3323,7 @@ class DataConsumer:
         async with self._main_app_ws_connect_lock:
             main_app_streams_to_clear_copy = list(self._required_streams_for_main_app)
             self._required_streams_for_main_app.clear()
-        if (
-            main_app_streams_to_clear_copy
-        ):  # If there were any subscriptions to main_app
+        if main_app_streams_to_clear_copy and config.SCREENER_BACKGROUND_ENABLED:
             logger.info(
                 "[DataSubMgmt] Cleared all required streams for main_app. Sending empty subscription list."
             )
@@ -2979,6 +3333,8 @@ class DataConsumer:
             )
 
     async def _main_app_ws_loop(self):
+        if not config.SCREENER_BACKGROUND_ENABLED:
+            return
         reconnect_delay = BINANCE_WS_RECONNECT_DELAY_BASE
         logger.info(f"Starting main_app_ws_loop. Connecting to {self._main_app_ws_url}")
         while self._running:
@@ -3309,10 +3665,16 @@ class DataConsumer:
         trade_deque = _global_agg_trade_deques.get(
             _trade_cache_key(uc_symbol, exchange_id, normalized_market_type)
         )
-        if not trade_deque:
+        if not trade_deque and not _is_native_market_exchange(exchange_id):
             trade_deque = _global_agg_trade_deques.get(uc_symbol)
         if not trade_deque:
             return
+        native = _is_native_market_exchange(exchange_id)
+        if native:
+            # The queued callback's event may have been followed by more
+            # trades before this coroutine runs. Compute and publish against
+            # the actual newest row included in this immutable calculation.
+            current_time_ms = trade_deque[-1]["T"]
 
         # 1. Removing old trades from deque
         min_time_ms = current_time_ms - (self.agg_trade_maxlen_seconds * 1000)
@@ -3431,8 +3793,15 @@ class DataConsumer:
                 calculated_metrics[f"tape_accel_mult_count_{window}s_60s"] = 1.0
 
         # 3. Update central cache
+        if native:
+            calculated_metrics["_native_tape_asof_ms"] = current_time_ms
         async with _global_pairs_lock:
-            _global_active_pairs[uc_symbol].update(calculated_metrics)
+            state = _global_active_pairs[
+                _pair_state_cache_key(uc_symbol, exchange_id, normalized_market_type)
+            ]
+            if native and current_time_ms < state.get("_native_tape_asof_ms", 0):
+                return
+            state.update(calculated_metrics)
         async with self._pairs_lock:
             self._active_pairs[uc_symbol].update(calculated_metrics)
 
@@ -3604,6 +3973,19 @@ class DataConsumer:
             return
 
         kline_df = kline_df_orig.copy()
+        if _is_native_market_exchange(exchange_id):
+            minutes = parse_timeframe_minutes(timeframe)
+            if not minutes:
+                return
+            # The WS close and next forming-bar event can reach the cache
+            # before the scheduled calculation runs. Compute indicators only
+            # from confirmed elapsed candles, not that new partial candle.
+            opened = pd.to_datetime(kline_df.index, utc=True)
+            kline_df = kline_df.loc[
+                opened + pd.Timedelta(minutes=minutes) <= pd.Timestamp.now(tz="UTC")
+            ].copy()
+            if kline_df.empty:
+                return
         calculated_indicators = {}
 
         # 1. Calculation of indicators via pandas_ta
@@ -3734,7 +4116,32 @@ class DataConsumer:
 
                 # Use the GLOBAL cache so that all DataConsumers see the indicators
                 async with _global_pairs_lock:
-                    global_pair_state = _global_active_pairs[uc_symbol]
+                    root_pair_state = _global_active_pairs[
+                        _pair_state_cache_key(
+                            uc_symbol, exchange_id, normalized_market_type
+                        )
+                    ]
+                    is_native = _is_native_market_exchange(exchange_id)
+                    indicator_bar_ms = int(kline_df.index[-1].timestamp() * 1000)
+                    if is_native:
+                        frame_times = root_pair_state.setdefault(
+                            "_native_indicator_frame_ms", {}
+                        )
+                        if frame_times.get(timeframe, 0) > indicator_bar_ms:
+                            return
+                        frame_times[timeframe] = indicator_bar_ms
+                        frames = root_pair_state.setdefault(
+                            "_native_indicator_frames", {}
+                        )
+                        global_pair_state = frames[timeframe] = {}
+                        _record_native_candle_price(
+                            root_pair_state,
+                            (indicator_bar_ms, 0, 0, 0, float(last_candle["close"])),
+                            timeframe,
+                            int(time.time() * 1000),
+                        )
+                    else:
+                        global_pair_state = root_pair_state
 
                     # Also update the LOCAL cache of the current instance for backward compatibility and tests
                     async with self._pairs_lock:
@@ -3789,7 +4196,12 @@ class DataConsumer:
                             "market_type": normalized_market_type,
                             "exchange_id": exchange_id,
                             "indicators": calculated_indicators,
-                            "pair_state": calculated_indicators,
+                            "pair_state": {} if is_native else calculated_indicators,
+                            **(
+                                {"indicator_bar_ms": indicator_bar_ms}
+                                if is_native
+                                else {}
+                            ),
                             "published_at_ms": int(time.time() * 1000),
                         }
 
@@ -3884,6 +4296,12 @@ class DataConsumer:
     ):
         uc_symbol = symbol.upper()
         log_prefix_base = f"[CacheUpdate:{data_type_key}:{uc_symbol}]"
+        pair_key = _pair_state_cache_key(
+            uc_symbol, exchange_id, market_type or self._effective_market_type()
+        )
+        native = _is_native_market_exchange(exchange_id)
+        native_close_event = False
+        native_history_only = False
 
         # 1. UPDATING GLOBAL CACHES (for multi-user mode)
         # Using global caches so that all DataConsumer see the same data
@@ -3915,42 +4333,123 @@ class DataConsumer:
                             float(k_data["v"]),
                         )
 
-                        # Updating or adding a candle to the deque
-                        if (
-                            kline_cache_deque
-                            and kline_cache_deque[-1][0] == candle_tuple[0]
-                        ):
-                            kline_cache_deque[-1] = candle_tuple
-                        else:
-                            kline_cache_deque.append(candle_tuple)
-                        _global_kline_df_cache[cache_key] = (
-                            _upsert_kline_dataframe_cache(
-                                _global_kline_df_cache.get(cache_key), candle_tuple
+                        if native:
+                            # A chart poll/reconnect may replay previously closed
+                            # bars before sending the current one. Never append
+                            # them out of order, or emit them as fresh entries.
+                            ts = candle_tuple[0]
+                            minutes = parse_timeframe_minutes(timeframe)
+                            if (
+                                not minutes
+                                or ts <= 0
+                                or type(k_data.get("x")) is not bool
+                            ):
+                                return
+                            step = minutes * 60_000
+                            now_ms = int(time.time() * 1000)
+                            if ts > now_ms or (k_data["x"] and ts + step > now_ms):
+                                return
+                            prior_closed = _global_native_closed_candles.get(
+                                cache_key, -1
                             )
-                        )
-                        _note_kline_update(cache_key)
-                        legacy_cache_key = f"{exchange_id}:{uc_symbol}:{timeframe}"
-                        if legacy_cache_key != cache_key:
-                            legacy_deque = _global_kline_cache[legacy_cache_key]
-                            if legacy_deque and legacy_deque[-1][0] == candle_tuple[0]:
-                                legacy_deque[-1] = candle_tuple
+                            if ts <= prior_closed and any(
+                                row[0] == ts for row in kline_cache_deque
+                            ):
+                                return
+                            if k_data["x"]:
+                                # Accept older data for history, but only the
+                                # latest completed interval can dispatch a
+                                # trading event. Already dispatched closes
+                                # never replay even if the socket is recreated.
+                                native_close_event = (
+                                    ts > prior_closed
+                                    and 0 <= now_ms - (ts + step) < step
+                                )
+                                _global_native_closed_candles[cache_key] = max(
+                                    ts, prior_closed
+                                )
+                            if kline_cache_deque and ts < kline_cache_deque[-1][0]:
+                                merged = {row[0]: row for row in kline_cache_deque}
+                                merged[ts] = candle_tuple
+                                rows = [merged[t] for t in sorted(merged)]
+                                kline_cache_deque.clear()
+                                kline_cache_deque.extend(rows)
+                                _global_kline_df_cache[cache_key] = (
+                                    _build_kline_dataframe_from_cache_rows(
+                                        list(kline_cache_deque)
+                                    )
+                                )
                             else:
-                                legacy_deque.append(candle_tuple)
-                            _global_kline_df_cache[legacy_cache_key] = (
+                                if kline_cache_deque and ts == kline_cache_deque[-1][0]:
+                                    kline_cache_deque[-1] = candle_tuple
+                                else:
+                                    kline_cache_deque.append(candle_tuple)
+                                _global_kline_df_cache[cache_key] = (
+                                    _upsert_kline_dataframe_cache(
+                                        _global_kline_df_cache.get(cache_key),
+                                        candle_tuple,
+                                    )
+                                )
+                            if (
+                                ts != kline_cache_deque[-1][0]
+                                and not native_close_event
+                            ):
+                                # A historical row may backfill a gap, but
+                                # must not refresh the live tail/price. Still
+                                # publish the row so a Redis subscriber can
+                                # independently restore that missing bar.
+                                native_history_only = True
+                        else:
+                            # Preserve all legacy CEX cache and event behavior.
+                            if (
+                                kline_cache_deque
+                                and kline_cache_deque[-1][0] == candle_tuple[0]
+                            ):
+                                kline_cache_deque[-1] = candle_tuple
+                            else:
+                                kline_cache_deque.append(candle_tuple)
+                            _global_kline_df_cache[cache_key] = (
                                 _upsert_kline_dataframe_cache(
-                                    _global_kline_df_cache.get(legacy_cache_key),
-                                    candle_tuple,
+                                    _global_kline_df_cache.get(cache_key), candle_tuple
                                 )
                             )
+                            legacy_cache_key = f"{exchange_id}:{uc_symbol}:{timeframe}"
+                            if legacy_cache_key != cache_key:
+                                legacy_deque = _global_kline_cache[legacy_cache_key]
+                                if (
+                                    legacy_deque
+                                    and legacy_deque[-1][0] == candle_tuple[0]
+                                ):
+                                    legacy_deque[-1] = candle_tuple
+                                else:
+                                    legacy_deque.append(candle_tuple)
+                                _global_kline_df_cache[legacy_cache_key] = (
+                                    _upsert_kline_dataframe_cache(
+                                        _global_kline_df_cache.get(legacy_cache_key),
+                                        candle_tuple,
+                                    )
+                                )
+                        if not native_history_only:
+                            _note_kline_update(cache_key)
 
-                        # Updating last_price in the GLOBAL cache
-                        async with _global_pairs_lock:
-                            _global_active_pairs[uc_symbol]["last_price"] = (
-                                candle_tuple[4]
-                            )  # close price
+                            # Updating last_price in the GLOBAL cache
+                            async with _global_pairs_lock:
+                                pair_state = _global_active_pairs[pair_key]
+                                if native:
+                                    _record_native_candle_price(
+                                        pair_state,
+                                        kline_cache_deque[-1],
+                                        timeframe,
+                                        now_ms,
+                                    )
+                                else:
+                                    pair_state["last_price"] = candle_tuple[4]
 
-                        # If the candle is closed, trigger indicator recalculation
-                        if k_data.get("x", False) and not self._use_redis_market_data:
+                        # Historical replay may refine cache, but must not
+                        # trigger indicator/event work for an already closed bar.
+                        if (
+                            native_close_event if native else k_data.get("x", False)
+                        ) and not self._use_redis_market_data:
                             self.loop.create_task(
                                 self._recalculate_kline_indicators(
                                     uc_symbol,
@@ -3976,20 +4475,55 @@ class DataConsumer:
                             "q": payload["q"],  # Quantity
                             "m": bool(payload["m"]),  # Is buyer maker
                         }
-                        _global_agg_trade_deques[
-                            _trade_cache_key(
-                                uc_symbol,
-                                exchange_id,
-                                market_type or self._effective_market_type(),
-                            )
-                        ].append(trade_data)
-                        _global_agg_trade_deques[uc_symbol].append(trade_data)
+                        trade_key = _trade_cache_key(
+                            uc_symbol,
+                            exchange_id,
+                            market_type or self._effective_market_type(),
+                        )
+                        trade_deque = _global_agg_trade_deques[trade_key]
+                        if native:
+                            # RISEx normalized trade IDs survive transport and
+                            # reconnect; don't count replayed fills twice.
+                            trade_id = payload.get("a")
+                            now_ms = int(time.time() * 1000)
+                            ts = trade_data["T"]
+                            if (
+                                payload.get("s") != uc_symbol
+                                or trade_id in (None, "")
+                                or not now_ms - self.agg_trade_maxlen_seconds * 1000
+                                <= ts
+                                <= now_ms + 1000
+                            ):
+                                return
+                            trade_data["a"] = str(trade_id)
+                            cutoff = now_ms - self.agg_trade_maxlen_seconds * 1000
+                            while trade_deque and trade_deque[0]["T"] < cutoff:
+                                trade_deque.popleft()
+                            if trade_deque and ts < trade_deque[-1]["T"]:
+                                return
+                            replay_ids = _global_native_trade_ids[trade_key]
+                            while (
+                                replay_ids and next(iter(replay_ids.values())) < cutoff
+                            ):
+                                replay_ids.popitem(last=False)
+                            if trade_data["a"] in replay_ids:
+                                return
+                            replay_ids[trade_data["a"]] = ts
+                            if len(replay_ids) > _NATIVE_TRADE_ID_LIMIT:
+                                replay_ids.popitem(last=False)
+                        trade_deque.append(trade_data)
+                        if not native:
+                            _global_agg_trade_deques[uc_symbol].append(trade_data)
 
                         # Updating last_price in the GLOBAL cache
                         async with _global_pairs_lock:
-                            _global_active_pairs[uc_symbol]["last_price"] = float(
-                                trade_data["p"]
-                            )
+                            pair_state = _global_active_pairs[pair_key]
+                            if native:
+                                _record_native_last_price(
+                                    pair_state, float(trade_data["p"]), ts, 2_000_000
+                                )
+                            else:
+                                pair_state["last_price"] = float(trade_data["p"])
 
                         # Starting recalculation of tape metrics
                         if not self._use_redis_market_data:
@@ -4021,7 +4555,29 @@ class DataConsumer:
                     market_type_for_cache = (
                         "futures" if "futures" in market_type else market_type.lower()
                     )
-                    cache_key = f"{uc_symbol_local}_{market_type_for_cache}"
+                    cache_key = _depth_cache_key(
+                        uc_symbol_local, exchange_id, market_type_for_cache
+                    )
+                    if native:
+                        # Reject a stale/out-of-order full snapshot (even
+                        # across a fresh WebSocket reconnect) before replacing
+                        # the latest complete same-venue depth.
+                        prior = self._latest_depth_cache.get(cache_key) or {}
+                        now_ms = int(time.time() * 1000)
+                        try:
+                            event_ms = int(payload["E"])
+                        except (TypeError, ValueError, KeyError):
+                            return
+                        if (
+                            uc_symbol_local != uc_symbol
+                            or not now_ms - 3000 <= event_ms <= now_ms + 1000
+                            or event_ms < int(prior.get("event_time_ms") or 0)
+                            or (
+                                event_ms == int(prior.get("event_time_ms") or 0)
+                                and payload.get("u") == prior.get("lastUpdateId")
+                            )
+                        ):
+                            return
 
                     bids = self._normalize_depth_levels(payload.get("b", []))
                     asks = self._normalize_depth_levels(payload.get("a", []))
@@ -4097,7 +4653,7 @@ class DataConsumer:
         event_to_push = None
         if data_type_key.startswith("kline_"):
             k_data = payload.get("k", {})
-            if k_data.get("x", False):
+            if native_close_event if native else k_data.get("x", False):
                 timeframe = data_type_key.split("_", 1)[1]
                 event_to_push = {
                     "type": "CANDLE_CLOSE",
@@ -4119,6 +4675,16 @@ class DataConsumer:
                 "quantity": float(payload["q"]),
                 "timestamp_ms": int(payload["T"]),
             }
+
+        if event_to_push and exchange_id in {
+            "risex",
+            "risex_testnet",
+            "decibel",
+            "decibel_testnet",
+        }:
+            event_to_push["exchange_id"] = exchange_id
+            if event_to_push["type"] == "CANDLE_CLOSE":
+                event_to_push["price"] = payload.get("k", {}).get("c")
 
         if event_to_push and stream_key:
             logger.info(
@@ -4153,6 +4719,8 @@ class DataConsumer:
                     )
 
     async def _send_subscriptions_to_main_app(self, force_send: bool = False):
+        if not config.SCREENER_BACKGROUND_ENABLED:
+            return
         log_prefix = "[SendSubMainApp]"
         async with self._main_app_ws_connect_lock:
             current_required_main_app_actual = (
@@ -4406,6 +4974,36 @@ class DataConsumer:
         logger.info(f"{log_prefix} Task started for CCXT Pro streaming.")
 
         executor = executor or self._executor_for_market(market_type)
+        native_stream = getattr(executor, "stream_public", None)
+        if native_stream is not None:
+            try:
+                delay = 1
+                while self._running:
+                    try:
+                        async with _global_ws_registry_lock:
+                            if stream_id not in _global_ws_registry:
+                                break
+                        async for payload in native_stream(symbol, data_type_key):
+                            async with _global_ws_registry_lock:
+                                if stream_id not in _global_ws_registry:
+                                    return
+                            await self._update_local_cache(
+                                data_type_key, symbol, payload, market_type, exchange_id
+                            )
+                            delay = 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "%s native stream disconnected", log_prefix, exc_info=True
+                        )
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 15)
+            finally:
+                async with self._binance_market_data_ws_lock:
+                    self._binance_market_data_ws_tasks.pop(stream_id, None)
+            return
+
         # We need the ccxt.pro exchange instance. It is usually inside self._executor._exchange_pro
         ccxt_pro_client = getattr(executor, "_exchange_pro", None)
         if ccxt_pro_client is None:

@@ -18,8 +18,13 @@ def include_application_routers(
     if is_central_hub:
         try:
             from ..hub_router import router as hub_router
+            from .pipeline_worker import router as history_worker_router
 
             app.include_router(hub_router)
+            app.include_router(history_worker_router)
+            from .research_worker import router as research_worker_router
+
+            app.include_router(research_worker_router)
             logger.info("Federation Hub router loaded successfully (Master Mode).")
         except ImportError as e:
             logger.error(f"Federation Hub router could not be loaded: {e}")

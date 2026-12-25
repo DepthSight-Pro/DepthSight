@@ -1,0 +1,13 @@
+services:
+  api:
+    environment:
+      USE_VERTEX_AI: "true"
+      GCP_KEY_PATH: /run/secrets/depthsight-vertex.json
+      GOOGLE_APPLICATION_CREDENTIALS: /run/secrets/depthsight-vertex.json
+    volumes:
+      - type: bind
+        source: /etc/depthsight-secrets/vertex/service-account.json
+        target: /run/secrets/depthsight-vertex.json
+        read_only: true
+        bind:
+          create_host_path: false

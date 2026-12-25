@@ -1,5 +1,6 @@
 # bot_module/data_loader.py
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -349,6 +350,13 @@ async def download_klines(
             df_local = df_local[
                 (df_local.index >= start_dt_utc) & (df_local.index <= end_dt_utc)
             ]
+        elif os.getenv("CLOUD_HISTORY_BUCKET"):
+            from bot_module.cloud_history import read_cloud_klines, supports_archive
+
+            if supports_archive(timeframe):
+                df_local = await asyncio.to_thread(
+                    read_cloud_klines, local_path, start_dt_utc, end_dt_utc
+                )
 
         if df_local is not None and not df_local.empty:
             last_local_ts = df_local.index[-1]
@@ -460,6 +468,17 @@ async def download_agg_trades(
         except Exception as e:
             logger.warning(f"Error reading partitioned data: {e}.")
             df_local = pd.DataFrame()
+    elif os.getenv("CLOUD_HISTORY_BUCKET"):
+        from bot_module.cloud_history import read_cloud_history
+
+        return await asyncio.to_thread(
+            read_cloud_history,
+            _safe_symbol(symbol),
+            "futures" if "futures" in market_type else "spot",
+            "aggTrade",
+            start_dt_utc,
+            end_dt_utc,
+        )
 
     api_start_dt = start_dt_utc
     if df_local is not None and not df_local.empty:
@@ -525,6 +544,17 @@ async def download_open_interest(
             df_local = df_local[
                 (df_local.index >= start_dt_utc) & (df_local.index <= end_dt_utc)
             ]
+        elif os.getenv("CLOUD_HISTORY_BUCKET"):
+            from bot_module.cloud_history import read_cloud_history
+
+            return await asyncio.to_thread(
+                read_cloud_history,
+                _safe_symbol(symbol),
+                "futures" if "futures" in market_type else "spot",
+                "open_interest",
+                start_dt_utc,
+                end_dt_utc,
+            )
 
         api_start_dt = start_dt_utc
         if df_local is not None and not df_local.empty:

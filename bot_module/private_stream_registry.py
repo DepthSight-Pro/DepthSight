@@ -235,6 +235,8 @@ async def ensure_stream(
     stop_fn: Callable[[], Awaitable[None]],
     label: str = "",
     heat: Optional[float] = None,
+    *,
+    existing_only=False,
 ) -> bool:
     """Attach a subscriber; open the shared loop on first demand.
 
@@ -254,6 +256,8 @@ async def ensure_stream(
     try:
         async with _registry_lock:
             entry = _entries.get(key)
+            if existing_only and (entry is None or sub_id not in entry.subscribers):
+                return False
             if entry is None:
                 entry = _entries[key] = _StreamEntry(
                     exchange_id=key[0], api_key_id=api_key_id
@@ -327,49 +331,38 @@ async def ensure_stream(
                 return bool(
                     fresh is not None and fresh.running and sub_id in fresh.subscribers
                 )
-        # Open outside the registry lock (login takes ~1s, may retry).
         try:
             ok = await open_fn_to_use(_make_router(key))
-        except Exception as e:
-            logger.warning(f"[PrivateStream:{key}] open failed: {e}")
+        except asyncio.CancelledError:
+            await _finish_open(key, entry, sub_id, stop_fn, False)
+            raise
+        except Exception:
+            logger.warning("[PrivateStream:%s] open failed", key, exc_info=True)
             ok = False
-        stop_orphan = False
-        async with _registry_lock:
-            entry = _entries.get(key)
-            if entry is None:
-                return False
-            entry.opening = False
-            try:
-                if not entry.subscribers:
-                    # Everyone left while we were opening: stop the orphan
-                    # with our own stop_fn (it opened this loop) and drop it.
-                    stop_orphan = bool(ok)
-                    _entries.pop(key, None)
-                    return False
-                if ok:
-                    entry.running = True
-                    entry.opened_at = time.monotonic()
-                    logger.info(
-                        f"[PrivateStream:{key}] shared loop live "
-                        f"({len(entry.subscribers)} subscriber(s))."
-                    )
-                    return True
-                # Open failed: drop our subscription, keep others intact.
-                entry.subscribers.pop(sub_id, None)
-                if not entry.subscribers:
-                    _entries.pop(key, None)
-                return False
-            finally:
-                entry.opened_event.set()
-        if stop_orphan:
-            try:
-                await stop_fn()
-            except Exception as e:
-                logger.warning(f"[PrivateStream:{key}] orphan stop failed: {e}")
-        return False
+        return await _finish_open(key, entry, sub_id, stop_fn, bool(ok))
     except Exception as e:
         logger.warning(f"[PrivateStream:{key}] ensure failed: {e}")
         return False
+
+
+async def _finish_open(key, entry, sub_id, stop_fn, ok):
+    async with _registry_lock:
+        if ok and sub_id in entry.subscribers and _entries.get(key) is entry:
+            entry.running = True
+            entry.opened_at = time.monotonic()
+            entry.opening = False
+            entry.opened_event.set()
+            return True
+    # The opener may already have allocated a connection before failing or
+    # being cancelled. Keep the slot reserved until its transport is closed.
+    await stop_fn()
+    async with _registry_lock:
+        entry.subscribers.pop(sub_id, None)
+        entry.opening = False
+        entry.opened_event.set()
+        if not entry.subscribers and _entries.get(key) is entry:
+            _entries.pop(key)
+    return False
 
 
 def report_heat(exchange_id: str, api_key_id: Any, heat: Optional[float]) -> None:
@@ -415,48 +408,41 @@ async def release_stream(exchange_id: str, api_key_id: Any, sub_id: Any) -> None
     key = (_norm_exchange(exchange_id), api_key_id)
     if api_key_id is None:
         return
-    migrate_to = None
-    stop_fn = None
-    try:
-        async with _registry_lock:
-            entry = _entries.get(key)
-            if entry is None:
-                return
-            left = entry.subscribers.pop(sub_id, None)
-            if left is None:
-                return
-            logger.info(
-                f"[PrivateStream:{key}] subscriber {left.label} detached "
-                f"({len(entry.subscribers)} left)."
-            )
-            if not entry.subscribers:
-                if entry.running:
-                    stop_fn = left.stop_fn
-                _entries.pop(key, None)
-            elif entry.owner_sub_id == sub_id and entry.running:
-                # Owner left with subscribers remaining: migrate the loop.
-                nxt = next(iter(entry.subscribers.values()))
-                entry.owner_sub_id = nxt.sub_id
-                entry.running = False
-                migrate_to = nxt
-        if stop_fn is not None:
-            try:
-                await stop_fn()
-            except Exception as e:
-                logger.warning(f"[PrivateStream:{key}] stop failed: {e}")
-            logger.info(f"[PrivateStream:{key}] shared loop stopped (no demand).")
-        elif migrate_to is not None:
-            try:
-                ok = await migrate_to.open_fn(_make_router(key))
-            except Exception as e:
-                logger.warning(f"[PrivateStream:{key}] migrate failed: {e}")
-                ok = False
-            async with _registry_lock:
-                entry = _entries.get(key)
-                if entry is not None and entry.owner_sub_id == migrate_to.sub_id:
-                    entry.running = bool(ok)
-    except Exception as e:
-        logger.warning(f"[PrivateStream:{key}] release failed: {e}")
+    async with _registry_lock:
+        entry = _entries.get(key)
+        if entry is None:
+            return
+        left = entry.subscribers.pop(sub_id, None)
+        if left is None:
+            return
+        if not entry.running or entry.owner_sub_id != sub_id:
+            if not entry.opening and not entry.subscribers:
+                _entries.pop(key)
+            return
+        entry.running = False
+        entry.opening = True
+        entry.opened_event.clear()
+    # Serialise the handoff with ensure_stream. If stop fails, keep the slot
+    # blocked and let subscribers use REST polling.
+    await left.stop_fn()
+    async with _registry_lock:
+        entry.opening = False
+        entry.opened_event.set()
+        next_sub = next(iter(entry.subscribers.values()), None)
+        if next_sub is None:
+            _entries.pop(key)
+            return
+    await ensure_stream(
+        exchange_id,
+        api_key_id,
+        next_sub.sub_id,
+        on_event=next_sub.on_event,
+        owns_cid=next_sub.owns_cid,
+        open_fn=next_sub.open_fn,
+        stop_fn=next_sub.stop_fn,
+        label=next_sub.label,
+        existing_only=True,
+    )
 
 
 def subscriber_count(exchange_id: str, api_key_id: Any) -> int:
@@ -467,6 +453,10 @@ def subscriber_count(exchange_id: str, api_key_id: Any) -> int:
 def is_stream_running(exchange_id: str, api_key_id: Any) -> bool:
     entry = _entries.get((_norm_exchange(exchange_id), api_key_id))
     return bool(entry and entry.running)
+
+
+def running_stream_count() -> int:
+    return sum(entry.running for entry in _entries.values())
 
 
 def stream_owner(exchange_id: str, api_key_id: Any) -> Any:

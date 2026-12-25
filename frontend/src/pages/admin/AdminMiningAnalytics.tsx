@@ -1190,19 +1190,43 @@ export const AdminMiningAnalytics: React.FC = () => {
 												onClick={() => setSelectedTrade(tr)}
 											>
 												<TableCell className="font-mono text-xs font-bold text-foreground">
-													{tr.symbol}
+													<div className="flex items-center gap-1.5">
+														<span>{tr.symbol}</span>
+														{tr.marketContext?.mode === "hedge" && (
+															<Badge variant="outline" className="border-cyan-500/40 text-cyan-300 bg-cyan-500/10 text-[9px] px-1 py-0 h-4 uppercase">
+																HEDGE
+															</Badge>
+														)}
+													</div>
 												</TableCell>
 												<TableCell>
-													<Badge
-														variant="outline"
-														className={`text-[10px] font-mono px-1.5 py-0 font-bold ${
-															isLong
-																? "border-emerald-500/40 text-emerald-400 bg-emerald-500/10"
-																: "border-rose-500/40 text-rose-400 bg-rose-500/10"
-														}`}
-													>
-														{tr.direction}
-													</Badge>
+													<div className="flex flex-col gap-0.5 items-start">
+														<Badge
+															variant="outline"
+															className={`text-[10px] font-mono px-1.5 py-0 font-bold ${
+																isLong
+																	? "border-emerald-500/40 text-emerald-400 bg-emerald-500/10"
+																	: "border-rose-500/40 text-rose-400 bg-rose-500/10"
+															}`}
+														>
+															{tr.direction}
+														</Badge>
+														{tr.marketContext?.execution?.entry_slippage_bps != null && (
+															<span
+																className={`text-[9px] font-mono ${
+																	Number(tr.marketContext.execution.entry_slippage_bps) <= 0
+																		? "text-emerald-400"
+																		: Number(tr.marketContext.execution.entry_slippage_bps) <= 5
+																			? "text-amber-300"
+																			: "text-rose-400"
+																}`}
+																title="Entry slippage (bps)"
+															>
+																{Number(tr.marketContext.execution.entry_slippage_bps) > 0 ? "+" : ""}
+																{Number(tr.marketContext.execution.entry_slippage_bps).toFixed(1)} bps
+															</span>
+														)}
+													</div>
 												</TableCell>
 												<TableCell className="font-mono text-xs text-muted-foreground">
 													<div className="flex items-center gap-1.5">

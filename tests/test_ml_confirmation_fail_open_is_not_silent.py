@@ -55,13 +55,11 @@ ramp-stop, because everything this test claims has already happened by then.
 
 import asyncio
 import logging
-import time
 
 import pytest
 
 from bot_module.controller import (
     ActivePositionMap,
-    LivePosition,
     SignalDirection,
     StrategySignal,
     TradingController,
@@ -69,13 +67,15 @@ from bot_module.controller import (
 from bot_module.paper_executor import PaperTradingExecutor
 from bot_module.risk_manager import RiskManager
 
+
 @pytest.fixture(autouse=True)
 def _propagate_bot_module_logs():
-    bml = logging.getLogger('bot_module')
+    bml = logging.getLogger("bot_module")
     old = bml.propagate
     bml.propagate = True
     yield
     bml.propagate = old
+
 
 USER_ID = 10
 SYMBOL = "BTCUSDT"
@@ -302,8 +302,7 @@ def test_absent_model_fails_closed_when_configured(monkeypatch):
     _run(controller, signal)
 
     rejections = [
-        e for e in controller.trade_logger.events
-        if e[0] == "SIGNAL_REJECTED_ML_LIVE"
+        e for e in controller.trade_logger.events if e[0] == "SIGNAL_REJECTED_ML_LIVE"
     ]
     assert rejections, (
         "With ML_CONFIRMATION_FAIL_OPEN=False a signal that cannot be confirmed "
@@ -416,8 +415,7 @@ def test_signal_not_rejected_by_absent_model_remains_fail_open():
     _run(controller, signal)
 
     rejections = [
-        e for e in controller.trade_logger.events
-        if e[0] == "SIGNAL_REJECTED_ML_LIVE"
+        e for e in controller.trade_logger.events if e[0] == "SIGNAL_REJECTED_ML_LIVE"
     ]
     assert not rejections, (
         "The absent model must not start rejecting trades -- that would halt "
@@ -466,8 +464,7 @@ def test_log_scope_property_did_not_swallow_the_rest_of_init():
     """
     init_consts = TradingController.__init__.__code__.co_consts
     assert any(
-        isinstance(c, str) and "Symbol cooldown after close" in c
-        for c in init_consts
+        isinstance(c, str) and "Symbol cooldown after close" in c for c in init_consts
     ), (
         "The symbol-cooldown log has left __init__. If a property or nested "
         "def was inserted into the constructor body, the statements after it "
@@ -476,16 +473,12 @@ def test_log_scope_property_did_not_swallow_the_rest_of_init():
     assert any(
         isinstance(c, str) and "TelegramNotifier instance received" in c
         for c in init_consts
-    ), (
-        "The TelegramNotifier status log has left __init__, same failure mode."
-    )
+    ), "The TelegramNotifier status log has left __init__, same failure mode."
 
 
 def test_log_scope_is_a_property_not_a_constructor_step():
     """`_log_scope` must be a property on the class, not code inside `__init__`."""
-    assert isinstance(
-        TradingController.__dict__.get("_log_scope"), property
-    ), (
+    assert isinstance(TradingController.__dict__.get("_log_scope"), property), (
         "_log_scope must be declared as a @property at class level. If it is "
         "defined inside __init__ it becomes dead code after its return."
     )
@@ -511,9 +504,9 @@ def test_startcmd_log_prefix_identifies_the_user():
         "StartCmd must resolve a per-user scope so twelve concurrent "
         f"controllers can be told apart. Got: {controller._log_scope!r}"
     )
-    assert controller._log_scope.startswith(
-        controller.api_key_name
-    ), "scope should still identify the trading mode"
+    assert controller._log_scope.startswith(controller.api_key_name), (
+        "scope should still identify the trading mode"
+    )
 
     # And the attributes it depends on must exist before any handler runs.
     import inspect

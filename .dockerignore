@@ -3,6 +3,14 @@
 # Git
 .git
 .gitignore
+.aws-emulator
+.aws
+.codex
+.agents
+**/.aws-emulator
+AWSMigrationResearch
+hub_private/tests
+hub_private/logs
 
 # Secrets — never bake into image layers (compose injects env at runtime)
 .env
@@ -14,7 +22,16 @@ gcp_key.json
 *.tar
 *.tar.gz
 *.tgz
+.aws-restore-*/
 db_backup.sql
+**/.env
+**/.env.*
+**/*.env
+.trading-worker-*
+**/gcp_key.json
+**/*.dump
+backups/
+depthsight-backup-*/
 
 # Docker
 Dockerfile
@@ -51,3 +68,4 @@ data/
 *.sqlite3
 *.csv
 data_storage/
+L2_data/

@@ -117,3 +117,21 @@ async def test_funding_ccxt_failure_maps_to_502(funding_app, monkeypatch):
     monkeypatch.setitem(sys.modules, "ccxt", types.ModuleType("ccxt"))
     resp = await _get(funding_app, {"symbol": "ZECUSDT", "exchange": "weex"})
     assert resp.status_code == 502
+
+
+@pytest.mark.parametrize("exchange", ["risex_testnet", "decibel", "decibel_testnet"])
+async def test_native_route_preserves_network_and_does_not_use_ccxt(
+    funding_app, monkeypatch, exchange
+):
+    from unittest.mock import AsyncMock
+    from bot_module.exchanges.native import funding
+
+    expected = {"exchange": exchange, "symbol": "BTCUSDT", "funding_rate": 0.0}
+    native_funding = AsyncMock(return_value=expected)
+    monkeypatch.setattr(funding, "native_funding", native_funding)
+    _install_fake_ccxt(monkeypatch, {})
+    resp = await _get(funding_app, {"symbol": "BTCUSDT", "exchange": exchange})
+    assert resp.status_code == 200
+    assert resp.json() == expected
+    native_funding.assert_awaited_once_with(exchange, "BTCUSDT")
+    assert _FakeFundingExchange.instances == []

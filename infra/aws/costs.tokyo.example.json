@@ -1,0 +1,22 @@
+[
+  {"category": "fixed", "item": "Lightsail Linux x86 4 GB bundle, attached IPv4", "monthly_units": 1, "usd_per_unit": "24.00"},
+  {"category": "storage", "item": "S3 Standard history, GB-month", "monthly_units": 50, "usd_per_unit": "0.025"},
+  {"category": "storage", "item": "Private ECR layers, GB-month", "monthly_units": 5, "usd_per_unit": "0.10"},
+  {"category": "storage", "item": "Optional Lightsail snapshots, GB-month", "monthly_units": 20, "usd_per_unit": "0.05"},
+  {"category": "storage", "item": "Optional DB backups in S3, GB-month", "monthly_units": 10, "usd_per_unit": "0.025"},
+  {"category": "storage", "item": "Versions, staging and result objects in S3, GB-month", "monthly_units": 0, "usd_per_unit": "0.025"},
+  {"category": "compute", "item": "Fargate On-Demand Linux x86 vCPU-hour", "monthly_units": 0, "usd_per_unit": "0.05056"},
+  {"category": "compute", "item": "Fargate On-Demand GB-hour of RAM", "monthly_units": 0, "usd_per_unit": "0.00553"},
+  {"category": "compute", "item": "Fargate Spot Linux x86 vCPU-hour, dated estimate", "monthly_units": 0, "usd_per_unit": "0.01606"},
+  {"category": "compute", "item": "Fargate Spot GB-hour of RAM, dated estimate", "monthly_units": 0, "usd_per_unit": "0.001756"},
+  {"category": "compute", "item": "Fargate additional scratch GB-hour, provisional allowance", "monthly_units": 0, "usd_per_unit": "0.00015"},
+  {"category": "trading", "item": "EC2 t3.medium On-Demand Linux instance hour", "monthly_units": 0, "usd_per_unit": "0.0544"},
+  {"category": "storage", "item": "EC2 gp3 GB-month", "monthly_units": 0, "usd_per_unit": "0.096"},
+  {"category": "network", "item": "Public IPv4 for Fargate and EC2, hours", "monthly_units": 0, "usd_per_unit": "0.005"},
+  {"category": "network", "item": "S3 Standard PUT/COPY/POST/LIST per 1,000", "monthly_units": 0, "usd_per_unit": "0.0047"},
+  {"category": "network", "item": "S3 Standard GET per 1,000", "monthly_units": 0, "usd_per_unit": "0.00037"},
+  {"category": "network", "item": "EC2 regional cross-AZ GB per billable side", "monthly_units": 0, "usd_per_unit": "0.01"},
+  {"category": "network", "item": "Tokyo taxable internet outbound GB, example first tier", "monthly_units": 0, "usd_per_unit": "0.114"},
+  {"category": "logs", "item": "CloudWatch Logs Standard ingestion GB", "monthly_units": 0, "usd_per_unit": "0.76"},
+  {"category": "logs", "item": "CloudWatch Logs storage GB-month", "monthly_units": 0, "usd_per_unit": "0.033"}
+]

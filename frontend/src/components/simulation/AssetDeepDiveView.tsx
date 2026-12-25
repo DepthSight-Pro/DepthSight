@@ -16,6 +16,8 @@ import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useAuth } from "@/context/AuthContext";
+import { readSimulationResult } from "./simulationTask";
 import { useSimulationStore } from "./simulationStore";
 import { useChartTheme } from "@/lib/chartTheme";
 
@@ -54,6 +56,7 @@ interface AssetDetailData {
 }
 
 export const AssetDeepDiveView: React.FC = () => {
+	const { token } = useAuth();
 	const { t } = useTranslation("simulation");
 	const { colors: chartColors } = useChartTheme();
 	const {
@@ -89,6 +92,7 @@ export const AssetDeepDiveView: React.FC = () => {
 	// Load asset data from API or fallback to inspector data
 	useEffect(() => {
 		if (!activeAsset) return;
+		const controller = new AbortController();
 
 		// Fallback: use trades from inspectorResult if available
 		const getTradesFromInspector = (): TradePoint[] => {
@@ -121,10 +125,14 @@ export const AssetDeepDiveView: React.FC = () => {
 			setLoading(true);
 			try {
 				const response = await fetch(
-					`${API_BASE}/api/simulation/asset-detail/${activeAsset}`,
+					`${API_BASE}/api/simulation/asset-detail/${encodeURIComponent(activeAsset)}`,
 					{
 						method: "POST",
-						headers: { "Content-Type": "application/json" },
+						headers: {
+							"Content-Type": "application/json",
+							...(token ? { Authorization: `Bearer ${token}` } : {}),
+						},
+						signal: controller.signal,
 						body: JSON.stringify({
 							strategy_json: strategyJson || {}, // Send an empty object if there is no strategy
 							variants: strategyJson ? ["raw", "oracle_be"] : [], // Without a strategy, we don't receive trades from the backtest
@@ -134,7 +142,7 @@ export const AssetDeepDiveView: React.FC = () => {
 				);
 
 				if (response.ok) {
-					const result = await response.json();
+					const result = await readSimulationResult(response, API_BASE, token, controller.signal);
 					// Merge API trades with inspector trades for complete view
 					const inspectorTrades = getTradesFromInspector();
 					const apiTrades = result.trades || [];
@@ -156,6 +164,7 @@ export const AssetDeepDiveView: React.FC = () => {
 					});
 				}
 			} catch (err) {
+				if (controller.signal.aborted) return;
 				console.error("Failed to load asset detail:", err);
 				// Fallback to inspector trades
 				const inspectorTrades = getTradesFromInspector();
@@ -165,12 +174,13 @@ export const AssetDeepDiveView: React.FC = () => {
 					trades: inspectorTrades,
 				});
 			} finally {
-				setLoading(false);
+				if (!controller.signal.aborted) setLoading(false);
 			}
 		};
 
 		loadData();
-	}, [activeAsset, strategyJson, config, inspectorResult]);
+		return () => controller.abort();
+	}, [activeAsset, strategyJson, config, inspectorResult, token]);
 
 	// Sync overlay - draw Oracle zones and trade points
 	const syncOverlay = useCallback(() => {

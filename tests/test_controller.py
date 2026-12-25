@@ -564,6 +564,36 @@ async def test_controller_start_stop(
 
 
 @pytest.mark.asyncio
+async def test_managed_boot_subscribes_after_market_data_starts(
+    controller, mock_consumer, monkeypatch
+):
+    timeline = []
+
+    async def restore(*args, **kwargs):
+        timeline.append("restore")
+
+    async def start_consumer():
+        timeline.append("consumer")
+
+    async def subscribe():
+        timeline.append("subscribe")
+
+    owner = AsyncMock()
+    evidence = AsyncMock()
+    controller.trading_checkpoint = (owner, evidence)
+    assert controller.running_strategy_instances
+    monkeypatch.setattr(controller, "_load_runtime_state", restore)
+    monkeypatch.setattr(controller, "_update_monitored_symbols", subscribe)
+    monkeypatch.setattr(controller, "_run_periodic_tasks", AsyncMock())
+    mock_consumer.start.side_effect = start_consumer
+    try:
+        await controller.start()
+        assert timeline[:3] == ["restore", "consumer", "subscribe"]
+    finally:
+        await controller.stop()
+
+
+@pytest.mark.asyncio
 async def test_controller_start_opens_stream_in_always_mode(
     controller, mock_executor, monkeypatch
 ):
@@ -1627,8 +1657,31 @@ def test_strategy_signal_treats_zero_stop_as_no_stop_loss():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("managed_exchange", "fill_price"),
+    [
+        (None, 49996.0),
+        ("binance", 49996.0),
+        ("bybit", 49996.0),
+        ("okx", 49996.0),
+        ("bitget", 49996.0),
+        ("weex", 49996.0),
+        ("hyperliquid", 49996.0),
+        ("binance", None),
+    ],
+    ids=[
+        "community",
+        "binance",
+        "bybit",
+        "okx",
+        "bitget",
+        "weex",
+        "hyperliquid",
+        "no-fill-price",
+    ],
+)
 async def test_process_signal_allows_same_symbol_in_spot_and_futures(
-    controller, mock_executor
+    controller, mock_executor, managed_exchange, fill_price
 ):
     symbol = "BTCUSDT"
     controller._active_positions.clear()
@@ -1642,6 +1695,9 @@ async def test_process_signal_allows_same_symbol_in_spot_and_futures(
     }
 
     mock_executor.market_type = "futures_usdtm"
+    mock_executor.exchange_id = managed_exchange or "binance"
+    mock_executor.durable_order_ids = managed_exchange is not None
+    mock_executor.entry_available = AsyncMock(return_value=True)
     mock_executor.supports_positions = True
     mock_executor.get_open_positions.return_value = []
     mock_executor.place_order = AsyncMock(
@@ -1651,15 +1707,18 @@ async def test_process_signal_allows_same_symbol_in_spot_and_futures(
             "status": "FILLED",
             "executedQty": "0.01",
             "origQty": "0.01",
-            "avgPrice": "50000.0",
+            "avgPrice": str(fill_price or 50000.0),
+            "executionAverage": str(fill_price) if fill_price else None,
             "fills": [
                 {
-                    "price": "50000.0",
+                    "price": str(fill_price),
                     "qty": "0.01",
                     "commission": "0",
                     "commissionAsset": "USDT",
                 }
-            ],
+            ]
+            if fill_price
+            else [],
             "error": False,
         }
     )
@@ -1738,7 +1797,12 @@ async def test_process_signal_allows_same_symbol_in_spot_and_futures(
             new_callable=AsyncMock,
             return_value=None,
         ),
-        patch.object(controller, "_handle_entry_fill", new_callable=AsyncMock),
+        patch.object(controller, "_handle_entry_fill", new_callable=AsyncMock) as fill,
+        patch.object(controller, "_save_runtime_state", new_callable=AsyncMock),
+        patch.object(controller, "_publish_state_to_redis", new_callable=AsyncMock),
+        patch.object(
+            controller, "_confirm_market_entry_short_poll", new_callable=AsyncMock
+        ) as poll,
     ):
         await controller._process_signal(
             make_signal("futures-cfg", "futures_usdtm"),
@@ -1747,6 +1811,7 @@ async def test_process_signal_allows_same_symbol_in_spot_and_futures(
                 "atr": 50.0,
                 "last_price": 50000.0,
                 "market_type": "futures_usdtm",
+                "trading_webhook_event": "futures-entry-1",
             },
         )
         await controller._process_signal(
@@ -1765,9 +1830,31 @@ async def test_process_signal_allows_same_symbol_in_spot_and_futures(
                 "atr": 50.0,
                 "last_price": 50000.0,
                 "market_type": "futures_usdtm",
+                "trading_webhook_event": "futures-entry-1",
             },
         )
 
+        await asyncio.sleep(0)
+
+    futures_fills = [
+        call.kwargs
+        for call in fill.await_args_list
+        if call.kwargs["market_type"] == "futures_usdtm"
+    ]
+    if fill_price is None:
+        assert not futures_fills
+        poll.assert_awaited_once()
+    else:
+        (futures_fill,) = futures_fills
+        assert futures_fill["avg_fill_price"] == (
+            fill_price if managed_exchange else 50000.0
+        )
+        poll.assert_not_awaited()
+    if managed_exchange:
+        assert (
+            controller._active_position_get(symbol, "futures_usdtm").status
+            == "PENDING_ENTRY"
+        )
     assert len(controller._active_positions) == 2
     assert controller._active_position_get(symbol, "futures_usdtm") is not None
     assert controller._active_position_get(symbol, "spot") is not None
@@ -1919,6 +2006,35 @@ async def test_close_position_with_market_type_closes_only_that_market(
     mock_executor.place_order.assert_not_called()
     mock_final_exit.assert_called_once()
     assert mock_final_exit.call_args.kwargs["market_type"] == "spot"
+
+
+@pytest.mark.asyncio
+async def test_managed_reconcile_waits_for_initial_stop_only_during_grace(controller):
+    from types import SimpleNamespace
+
+    from bot_module.trading_ownership import TradingWriteBlocked
+
+    position = make_position_for_market("XRPUSDT", entry_order_id=101)
+    position.time_status_open = time.time()
+    controller._active_position_set(position)
+    owner = SimpleNamespace(
+        is_quarantined=AsyncMock(return_value=False), quarantine=AsyncMock()
+    )
+    verify = AsyncMock(side_effect=TradingWriteBlocked("No verified stop"))
+    controller.trading_checkpoint = owner, SimpleNamespace(verify_checkpoint=verify)
+
+    with (
+        patch.object(controller, "_streamless_poll_once", new_callable=AsyncMock),
+        patch.object(controller, "_contain_managed_quarantine", new_callable=AsyncMock),
+    ):
+        await controller._reconcile_positions_with_exchange()
+        verify.assert_not_awaited()
+        owner.quarantine.assert_not_awaited()
+
+        position.time_status_open -= controller.sl_placement_grace_period + 1
+        await controller._reconcile_positions_with_exchange()
+        assert verify.await_count == 2
+        owner.quarantine.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -3142,9 +3258,9 @@ async def test_streamless_poll_tick_skips_sibling_polled_key(controller, monkeyp
     from bot_module import private_stream_registry as reg
 
     reg.reset_registry()
+    controller.api_key_id = 42
     live = SimpleNamespace(
         exchange_id="bitget",
-        api_key="test-key-1",
         start_user_data_stream=AsyncMock(),
         stop_user_data_stream=AsyncMock(),
     )
@@ -3155,7 +3271,7 @@ async def test_streamless_poll_tick_skips_sibling_polled_key(controller, monkeyp
     monkeypatch.setattr(controller, "_streamless_poll_once", poll_once)
 
     needed = {(ex, key) for ex, key, _e in controller._stream_executors()}
-    assert needed == {("bitget", "test-key-1")}
+    assert needed == {("bitget", 42)}
     for ex, key in needed:
         assert reg.should_poll(ex, key, 3600.0) is True
 

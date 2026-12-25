@@ -1,7 +1,9 @@
 # api/database.py
 import os
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.pool import NullPool
 from contextlib import asynccontextmanager
 
 # 1. Read all necessary data from environment variables
@@ -19,6 +21,11 @@ if not all([DB_USER, DB_PASS, DB_HOST, DB_NAME]):
 
 # 3. Assemble connection string from retrieved variables
 DATABASE_URL = f"postgresql+asyncpg://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+
+# Alembic and API startup both manage schema state in the same database.
+POSTGRES_SCHEMA_INIT_LOCK = text(
+    "SELECT pg_advisory_xact_lock(hashtext('depthsight:schema-init'))"
+)
 
 
 def _int_env(name: str, default: int) -> int:
@@ -79,13 +86,14 @@ engine_options = {
     "pool_recycle": POOL_RECYCLE,
     "pool_pre_ping": POOL_PRE_PING,
 }
+if _bool_env("DB_DISABLE_POOL", False):
+    # A disposable worker uses separate event loops for heartbeats and Celery task bodies.
+    engine_options = {"poolclass": NullPool}
 if STATEMENT_CACHE_SIZE is not None:
     # connect_args pass straight to asyncpg.
     engine_options["connect_args"] = {"statement_cache_size": STATEMENT_CACHE_SIZE}
 
-# Direct DSN bypassing any pooler, for code that needs session-level
-# guarantees PgBouncer transaction mode cannot provide (e.g. the mining-epoch
-# advisory lock in tasks.py, which must hold one server connection). Unset =
+# Direct DSN bypassing any pooler, for isolated worker operations. Unset =
 # same as DATABASE_URL. Set this to the real Postgres when POSTGRES_HOST
 # points at PgBouncer.
 _DIRECT_DATABASE_URL = os.environ.get("DB_DIRECT_DATABASE_URL")
@@ -143,9 +151,7 @@ async def get_isolated_worker_session():
     Creates fully isolated engine and session for a single Celery task.
     Guarantees that all resources (including connection pool) are destroyed after use.
     Used as async context manager (async with).
-    Uses DIRECT_DATABASE_URL (bypasses PgBouncer when set): session-level
-    guarantees such as the mining-epoch advisory lock need one real server
-    connection, which transaction pooling cannot provide.
+    Uses DIRECT_DATABASE_URL (bypasses PgBouncer when set).
     """
     # 1. Create a new, temporary engine for this specific task.
     worker_engine = create_async_engine(DIRECT_DATABASE_URL, **engine_options)
@@ -154,14 +160,9 @@ async def get_isolated_worker_session():
     WorkerSessionLocal = async_sessionmaker(worker_engine, expire_on_commit=False)
 
     # 3. Create and yield session.
-    async with WorkerSessionLocal() as session:
-        try:
+    try:
+        # Session close rolls back any active transaction and releases its lock.
+        async with WorkerSessionLocal() as session:
             yield session
-        except Exception:
-            await session.rollback()
-            raise
-        finally:
-            await session.close()
-
-    # 4. After completing 'with' block, guarantee destruction of engine and connection pool.
-    await worker_engine.dispose()
+    finally:
+        await worker_engine.dispose()

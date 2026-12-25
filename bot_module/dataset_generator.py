@@ -119,6 +119,9 @@ class DatasetGenerator:
                 initial_balance=10000,  # Not used, but required by the constructor
                 min_trades_required=0,
                 risk_params={"risk_pct_per_trade": 0.01},  # Not used
+                backtest_risk_params={"risk_pct_per_trade": 0.01},
+                strategy_defaults=getattr(config, "STRATEGY_DEFAULTS", {}),
+                ml_sim_log_path=None,
                 execution_config={"commission_pct": 0, "slippage_pct": 0},  # Not used
                 # Key flags to activate data collection mode
                 ml_training_mode=True,
@@ -161,7 +164,9 @@ class DatasetGenerator:
             initial_df = pd.DataFrame(training_data_list)
 
             # Extracting and normalizing JSON with features
-            features_json = initial_df["raw_features_json"].apply(pd.Series)
+            features_json = (
+                initial_df["raw_features_json"].apply(pd.Series).sort_index(axis=1)
+            )
 
             # Remove the original JSON column and merge with the expanded features
             final_df = pd.concat(
@@ -170,7 +175,12 @@ class DatasetGenerator:
 
             # Define the list of columns that are features
             # These are all columns except for service ones (`y_true`, `timestamp`, `strategy`, etc.)
-            non_feature_cols = ["y_true", "timestamp_signal", "strategy"]
+            non_feature_cols = [
+                "y_true",
+                "timestamp_signal",
+                "timestamp_close",
+                "strategy",
+            ]
             feature_names = [
                 col for col in final_df.columns if col not in non_feature_cols
             ]

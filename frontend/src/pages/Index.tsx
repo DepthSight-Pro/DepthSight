@@ -65,7 +65,7 @@ import {
 	maxDrawdownPct,
 	summarizeTrades,
 } from "@/lib/analytics";
-import { exchangeMeta, normalizeExchangeKey, isUnifiedAccountExchange } from "@/lib/exchanges";
+import { exchangeMeta, normalizeExchangeKey, isUnifiedAccountExchange, resolveKlineExchange } from "@/lib/exchanges";
 import { resolveStrategyTimeframe } from "@/lib/strategyMeta";
 import { cn } from "@/lib/utils";
 import { useAccountStore } from "@/stores/accountStore";
@@ -518,9 +518,12 @@ const Index = () => {
 					? config?.apiKeys?.find((k: ApiKey) => Number(k.id) === apiKeyId)
 							?.exchange
 					: null;
+			const rawExchange = p.exchange ?? p.exchange_id ?? null;
 			const exKey =
-				normalizeExchangeKey(p.exchange ?? p.exchange_id) ??
+				normalizeExchangeKey(rawExchange) ??
 				normalizeExchangeKey(apiKeyEx);
+			const klineExchange =
+				resolveKlineExchange(rawExchange, apiKeyEx) ?? exKey;
 
 			const displayStrategy = resolvePositionStrategyName(
 				{
@@ -552,7 +555,7 @@ const Index = () => {
 				strategy: displayStrategy,
 				strategy_name: displayStrategy,
 				exchange: exKey,
-				exchange_id: p.exchange ?? p.exchange_id ?? exKey ?? null,
+				exchange_id: klineExchange,
 				entryTime: p.entry_time ?? p.entryTime ?? null,
 				entry_time: p.entry_time ?? p.entryTime ?? null,
 				apiKeyId,
@@ -1161,7 +1164,7 @@ const Index = () => {
 										<Td>
 											<PositionSparkline
 												symbol={p.symbol}
-												exchange={p.exchange}
+												exchange={p.exchange_id ?? p.exchange}
 												fallbackPrice={p.mark}
 												width={80}
 												height={22}
@@ -1387,6 +1390,7 @@ const Index = () => {
 						api_key_id: chartPos.api_key_id ?? chartPos.apiKeyId,
 						exchange:
 							chartPos.exchange ?? chartPos.exchange_id ?? null,
+						exchange_id: chartPos.exchange_id ?? null,
 						executions: chartPos.executions ?? [],
 						signal_details_json: chartPos.signal_details_json,
 						partial_tp_orders: chartPos.partial_tp_orders,

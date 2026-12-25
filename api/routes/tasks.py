@@ -1,11 +1,19 @@
+import asyncio
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from typing import Annotated
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status, Query
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 import redis.asyncio as redis
 
 from datetime import datetime, timezone
 from api.celery_app import celery_app
 from celery.result import AsyncResult
+from bot_module.cloud_artifacts import (
+    OBJECT_RESULT_MARKER,
+    read_result,
+    result_download_url,
+)
 
 from .. import crud, models, schemas
 from ..auth import get_current_user
@@ -26,6 +34,49 @@ tasks_router = APIRouter(
     tags=["Tasks"],
     dependencies=[Depends(get_current_user)],
 )
+
+_TERMINAL_STATUSES = {
+    "COMPLETED": "SUCCESS",
+    "SUCCESS": "SUCCESS",
+    "FAILED": "FAILURE",
+    "FAILURE": "FAILURE",
+    "REVOKED": "REVOKED",
+}
+
+
+def task_result_summary(task):
+    if (
+        isinstance(task.results, dict)
+        and task.results.get(OBJECT_RESULT_MARKER) is True
+    ):
+        return {
+            key: value
+            for key, value in task.results.items()
+            if key != OBJECT_RESULT_MARKER
+        }
+    return task.results
+
+
+async def terminal_result(db, task, signed_result):
+    if (
+        not isinstance(task.results, dict)
+        or task.results.get(OBJECT_RESULT_MARKER) is not True
+    ):
+        return task.results, None
+    job = await db.get(models.CloudComputeJob, task.task_id)
+    if job and job.user_id == task.user_id and job.result_artifact:
+        try:
+            args = (job.result_artifact, task.user_id, task.task_id)
+            if signed_result:
+                return task_result_summary(task), await asyncio.to_thread(
+                    result_download_url, *args, 120
+                )
+            return await asyncio.to_thread(read_result, *args), None
+        except Exception as exc:
+            logger.warning("Cloud task result unavailable (%s)", type(exc).__name__)
+    raise HTTPException(
+        status_code=503, detail="Task result is temporarily unavailable."
+    )
 
 
 @tasks_router.get(
@@ -48,21 +99,13 @@ async def get_all_tasks(
     response_tasks = []
     for task_in_db in db_tasks:
         celery_result = AsyncResult(task_in_db.task_id, app=celery_app)
-        live_status = celery_result.state
-
-        # If Celery reports PENDING, but the DB has a final state, trust the DB.
-        final_status = live_status
-        if live_status == "PENDING" and task_in_db.status in [
-            "COMPLETED",
-            "SUCCESS",
-            "FAILURE",
-            "STOPPED",
-        ]:
-            final_status = task_in_db.status
+        final_status = task_in_db.status
+        if final_status not in _TERMINAL_STATUSES and final_status != "STOPPED":
+            final_status = celery_result.state
 
         progress_info_payload = None
         if (
-            celery_result.state == "PROGRESS"
+            final_status == "PROGRESS"
             and celery_result.info
             and isinstance(celery_result.info, dict)
         ):
@@ -80,7 +123,7 @@ async def get_all_tasks(
             submitted_at=task_in_db.submitted_at,
             request_params=task_in_db.parameters,
             progress_info=progress_info_payload,
-            results=task_in_db.results,
+            results=task_result_summary(task_in_db),
             error_message=task_in_db.error_message,
             completed_at=task_in_db.completed_at,
         )
@@ -94,8 +137,10 @@ async def get_all_tasks(
 )
 async def get_task_status_endpoint(
     task_id: str,
+    response: Response,
     current_user: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    signed_result: bool = False,
 ):
     logger.info(
         f"User '{current_user.username}' (ID: {current_user.id}) requesting status for task {task_id}."
@@ -110,7 +155,30 @@ async def get_task_status_endpoint(
         )
 
     celery_result = AsyncResult(task_id, app=celery_app)
-    live_celery_status = celery_result.state
+    terminal_status = _TERMINAL_STATUSES.get(db_task.status)
+    if terminal_status:
+        results, result_url = await terminal_result(db, db_task, signed_result)
+        if result_url:
+            response.headers["Cache-Control"] = "private, no-store"
+        return {
+            "data": schemas.TaskStatusResponse(
+                task_id=db_task.task_id,
+                status=terminal_status,
+                submitted_at=db_task.submitted_at,
+                request_params=db_task.parameters,
+                completed_at=db_task.completed_at,
+                error_message=db_task.error_message,
+                results=results,
+                result_url=result_url,
+            )
+        }
+    try:
+        live_celery_status = celery_result.state
+    except redis.RedisError:
+        job = await db.get(models.CloudComputeJob, task_id)
+        if not job or job.user_id != current_user.id:
+            raise
+        live_celery_status = "STARTED" if job.claimed_at else "PENDING"
 
     response_data_dict = {
         "task_id": db_task.task_id,
@@ -199,6 +267,86 @@ async def get_task_status_endpoint(
     return {"data": schemas.TaskStatusResponse(**response_data_dict)}
 
 
+@tasks_router.get("/tasks/{task_id}/artifact")
+async def get_cloud_result_artifact(
+    task_id: str,
+    response: Response,
+    current_user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    job, task = models.CloudComputeJob, models.Task
+    reference = await db.scalar(
+        select(job.result_artifact)
+        .join(task, (task.task_id == job.task_id) & (task.user_id == job.user_id))
+        .where(
+            job.task_id == task_id,
+            job.user_id == current_user.id,
+            task.status.in_(("SUCCESS", "COMPLETED")),
+        )
+    )
+    if not reference:
+        raise HTTPException(
+            status_code=404, detail="Task result artifact not available."
+        )
+    expires = 120
+    try:
+        url = await asyncio.to_thread(
+            result_download_url, reference, current_user.id, task_id, expires
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=404, detail="Task result artifact not available."
+        ) from exc
+    except Exception as exc:
+        logger.warning("Signing cloud result failed (%s)", type(exc).__name__)
+        raise HTTPException(
+            status_code=503, detail="Task result download is temporarily unavailable."
+        ) from exc
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"data": {"url": url, "expires_in": expires}}
+
+
+@tasks_router.post("/tasks/{task_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+async def cancel_cloud_task(
+    task_id: str,
+    current_user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy import select, update
+
+    from api.cloud_compute import CLOSED
+
+    job = await db.scalar(
+        select(models.CloudComputeJob)
+        .where(
+            models.CloudComputeJob.task_id == task_id,
+            models.CloudComputeJob.user_id == current_user.id,
+        )
+        .with_for_update()
+    )
+    if job is None:
+        raise HTTPException(status_code=404, detail="Cloud job not found.")
+    if job.state != CLOSED:
+        job.cancel_requested = True
+        child = models.CloudComputeJob
+        await db.execute(
+            update(child)
+            .where(
+                child.parent_task_id == task_id,
+                child.user_id == current_user.id,
+                child.state != CLOSED,
+            )
+            .values(cancel_requested=True)
+        )
+    await db.commit()
+    return {
+        "data": {
+            "task_id": task_id,
+            "status": "completed" if job.state == CLOSED else "cancelling",
+        }
+    }
+
+
 @tasks_router.post(
     "/optimizations",
     status_code=status.HTTP_202_ACCEPTED,
@@ -206,7 +354,6 @@ async def get_task_status_endpoint(
     summary="Start optimization",
     dependencies=[
         Depends(require_permission("run_optimization")),
-        Depends(check_concurrent_task_limit("run_optimization")),
     ],
 )
 async def run_optimization(
@@ -214,6 +361,7 @@ async def run_optimization(
     db: AsyncSession = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
     redis_client: redis.Redis = Depends(get_redis_client),
+    idempotency_key: Annotated[str | None, Header()] = None,
 ):
     logger.info(
         f"User '{current_user.username}' (ID: {current_user.id}) started optimization: {request.strategy_name} for symbol {request.symbol}."
@@ -222,6 +370,22 @@ async def run_optimization(
     user_plan = plans_config.get_plan(current_user.plan)
     limits = user_plan.get("limits", {})
     priority = limits.get("celery_task_priority", 9)
+    from api.cloud_routes import queue_cloud_workload
+
+    cloud_id = await queue_cloud_workload(
+        db,
+        current_user,
+        redis_client,
+        "run_optimization_task",
+        request.model_dump(mode="json"),
+        priority,
+        idempotency_key=idempotency_key,
+    )
+    if cloud_id:
+        return {"data": {"task_id": cloud_id, "status": "pending"}}
+    await check_concurrent_task_limit("run_optimization")(
+        current_user, redis_client, db
+    )
 
     try:
         celery_task = celery_app.send_task(
@@ -268,6 +432,20 @@ async def get_optimization_status(
             detail="Optimization task not found in DB",
         )
 
+    terminal = _TERMINAL_STATUSES.get(db_task.status)
+    if terminal:
+        results, _ = await terminal_result(db, db_task, False)
+        return {
+            "data": schemas.TaskStatusResponse(
+                task_id=task_id,
+                status=terminal,
+                submitted_at=db_task.submitted_at,
+                request_params=db_task.parameters,
+                completed_at=db_task.completed_at,
+                error_message=db_task.error_message,
+                results=results,
+            )
+        }
     celery_result = AsyncResult(task_id, app=celery_app)
     live_celery_status = celery_result.state
 

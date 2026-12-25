@@ -27,7 +27,13 @@ import {
 	normalizeLiveMarket,
 } from "./types";
 
+import { nativeMarks } from "./native";
+
 const REGISTRY: Record<string, CreateMarksAdapter> = {
+	risex: nativeMarks("risex"),
+	risex_testnet: nativeMarks("risex_testnet"),
+	decibel: nativeMarks("decibel"),
+	decibel_testnet: nativeMarks("decibel_testnet"),
 	binance: createBinanceFuturesAdapter,
 	binance_spot: createBinanceSpotAdapter,
 	bybit: createBybitFuturesAdapter,
@@ -55,6 +61,10 @@ export const normalizeLiveExchange = (exchange?: string | null): string => {
 	const base = raw
 		.replace(/_testnet$/, "")
 		.replace(/_(futures|usdtm|usdm|linear|swap|spot)$/, "");
+	if (base === "risex" || base === "decibel") {
+		return base + (raw.replace(/_testnet$/, "").endsWith("_spot") ? "_spot" : "")
+			+ (raw.endsWith("_testnet") ? "_testnet" : "");
+	}
 	if (
 		base === "bybit" ||
 		base === "okx" ||
@@ -83,9 +93,11 @@ export const groupByExchange = (
 ): Record<string, string[]> => {
 	const groups: Record<string, string[]> = {};
 	for (const it of items) {
-		const sym = cleanSymbol(it.symbol);
-		if (!sym) continue;
 		const key = groupKeyFor(it.exchange, it.market);
+		const sym = /^(risex|decibel)(_|$)/.test(key)
+			? it.symbol.trim().toUpperCase()
+			: cleanSymbol(it.symbol);
+		if (!sym) continue;
 		if (!groups[key]) groups[key] = [];
 		if (!groups[key].includes(sym)) groups[key].push(sym);
 	}
@@ -106,7 +118,10 @@ export const createLiveMarksManager = (onTick: MarksCallback) => {
 		}
 		for (const [ex, syms] of Object.entries(groups)) {
 			const base = ex.endsWith("_spot") ? ex.slice(0, -5) : ex;
-			const factory = REGISTRY[ex] ?? REGISTRY[base] ?? REGISTRY.binance;
+			const known = REGISTRY[ex] ?? REGISTRY[base];
+			// A venue-specific price is unavailable until its own adapter is configured.
+			if (!known && /^(risex|decibel)(_|$)/.test(ex)) continue;
+			const factory = known ?? REGISTRY.binance;
 			if (!handles[ex]) handles[ex] = factory(onTick);
 			handles[ex].setSymbols(syms);
 		}

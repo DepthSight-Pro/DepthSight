@@ -1,0 +1,37 @@
+services:
+  enterprise:
+    image: ${ENTERPRISE_IMAGE:?Set a reviewed Enterprise image}
+    pull_policy: never
+    env_file: enterprise.runtime.env
+    environment:
+      ENTERPRISE_TOKEN_FILE: /run/secrets/enterprise-token
+      ENTERPRISE_OBJECT_TOKEN_FILE: /run/secrets/enterprise-object-token
+      ENTERPRISE_STATE_PATH: /app/state/resources.sqlite3
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - resources:/app/state
+    secrets:
+      - enterprise-token
+      - enterprise-object-token
+    ports:
+      - "127.0.0.1:${ENTERPRISE_PORT:-8090}:8090"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8090/health', timeout=2).close()"]
+      interval: 10s
+      start_period: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  resources:
+    name: ${ENTERPRISE_VOLUME:?Set a dedicated persistent volume}
+
+secrets:
+  enterprise-token:
+    file: ${ENTERPRISE_TOKEN_PATH:?Set the host token file}
+  enterprise-object-token:
+    file: ${ENTERPRISE_OBJECT_TOKEN_PATH:?Set the host object token file}

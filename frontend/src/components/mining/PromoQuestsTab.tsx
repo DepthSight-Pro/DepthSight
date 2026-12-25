@@ -273,7 +273,7 @@ export const PromoQuestsTab: React.FC<PromoQuestsTabProps> = ({ promoStatus, eli
 											) : targetExKey === "bitget" ? (
 												<BitgetLogoSvg className="h-full w-full drop-shadow-[0_1px_4px_rgba(29,162,180,0.5)]" />
 											) : targetExLogo ? (
-												<img src={targetExLogo} alt={targetExLabel} className="h-full w-full object-contain" />
+												<img src={targetExLogo} alt={targetExLabel} className={`h-full w-full object-contain ${targetExKey === "decibel" ? "bg-white rounded-md p-1" : ""}`} />
 											) : (
 												<BitgetLogoSvg className="h-full w-full drop-shadow-[0_1px_4px_rgba(29,162,180,0.5)]" />
 											)

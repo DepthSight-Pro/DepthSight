@@ -7,11 +7,11 @@ import logging
 import random
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Dict, Optional, Any, Set, List, Tuple, Union, Callable
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_UP, ROUND_DOWN, InvalidOperation
 import pandas as pd
 import json
@@ -68,6 +68,9 @@ except ImportError:
 
 
 logger = logging.getLogger("bot_module.controller")
+
+_NATIVE_EXIT_PROOF_SECONDS = 8.0
+_NATIVE_EXIT_SIBLING_CLEANUP_SECONDS = 12.0
 # Check in case the logger is not configured globally
 if not logging.getLogger("bot_module").hasHandlers():
     logging.basicConfig(level=logging.INFO, format=config.LOG_FORMAT)
@@ -239,9 +242,13 @@ class PartialTpOrderInfo:
     status: str = "PENDING"  # PENDING, VIRTUAL_PENDING, VIRTUAL_TRIGGERING, FILLED, CANCELLED, FAILED
     fill_price: Optional[float] = None
     commission: Optional[float] = None
+    # Strategy target stays unrounded. Native Testnet reconciliation uses the
+    # separately acknowledged exchange terms, with no float conversion.
+    native_limit_price: Optional[str] = None
+    native_orig_quantity: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        data = {
             "target_price": self.target_price,
             "orig_fraction": self.orig_fraction,
             "quantity": self.quantity,
@@ -251,6 +258,10 @@ class PartialTpOrderInfo:
             "fill_price": self.fill_price,
             "commission": self.commission,
         }
+        if self.native_limit_price is not None or self.native_orig_quantity is not None:
+            data["native_limit_price"] = self.native_limit_price
+            data["native_orig_quantity"] = self.native_orig_quantity
+        return data
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PartialTpOrderInfo":
@@ -283,6 +294,13 @@ class DcaOrderInfo:
         return cls(**data)
 
 
+def _acknowledged_ladder_terms(executor, report, quantity, price):
+    # Signed native lot/tick precision can differ from the strategy's calculation.
+    if getattr(executor, "exchange_id", None) in {"decibel", "risex"}:
+        return float(report["origQty"]), float(report["price"])
+    return quantity, price
+
+
 @dataclass
 class LivePosition(BasePosition):
     """Extends BasePosition with fields specific to live trading."""
@@ -295,6 +313,11 @@ class LivePosition(BasePosition):
     entry_order_status: str = "PENDING"
     partial_tp_orders: List[PartialTpOrderInfo] = field(default_factory=list)
     dca_orders: List[DcaOrderInfo] = field(default_factory=list)
+    managed_scale_in_fills: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    managed_native_entry_price: Optional[str] = None
+    managed_native_close_order_id: Optional[str] = None
+    managed_tp_fills: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    managed_stop_fills: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     execution_events: List[Dict[str, Any]] = field(default_factory=list)
     original_partial_targets_plan: Optional[List[PartialTarget]] = None
     time_status_open: Optional[float] = None
@@ -362,6 +385,25 @@ class LivePosition(BasePosition):
     def to_dict(self) -> Dict[str, Any]:
         """Serializes the position to a dictionary suitable for JSON."""
         data = vars(self).copy()
+        for journal in (
+            "managed_scale_in_fills",
+            "managed_tp_fills",
+            "managed_stop_fills",
+        ):
+            if data[journal]:
+                data[journal] = {ref: dict(fill) for ref, fill in data[journal].items()}
+            else:
+                data.pop(journal)
+        for ref_field in (
+            "managed_native_entry_price",
+            "managed_native_close_order_id",
+        ):
+            if not data[ref_field]:
+                data.pop(ref_field)
+        if self.grid_pending_orders:
+            data["grid_pending_orders"] = [
+                dict(order) for order in self.grid_pending_orders
+            ]
         # Handle Enums
         if isinstance(data.get("direction"), SignalDirection):
             data["direction"] = data["direction"].value
@@ -790,6 +832,181 @@ class TradingController:
         ) and not self._position_has_active_stop_target(position)
 
     @staticmethod
+    async def _check_risex_entry_stop(
+        executor,
+        symbol,
+        quantity,
+        price,
+        stop,
+        *,
+        no_stop,
+        exchange_trailing=False,
+        take_profit=None,
+    ) -> bool:
+        if getattr(executor, "exchange_id", None) != "risex":
+            return True
+        from bot_module.exchanges.native.catalog import NativeVenueError
+
+        try:
+            if exchange_trailing:
+                raise NativeVenueError("RISEx exchange trailing stop is not supported")
+            if no_stop and not stop and not take_profit:
+                return True
+            if not no_stop and (not stop or stop <= 0):
+                raise NativeVenueError(
+                    "RISEx entry has no valid price for its required stop"
+                )
+            check = getattr(executor, "check_entry_protection", None)
+            if check is None:
+                raise NativeVenueError(
+                    "RISEx entry has no verified route for its required stop"
+                )
+            await check(symbol, quantity, price, max(stop or 0, take_profit or 0))
+        except Exception as exc:
+            logger.warning(
+                "RISEx entry blocked before order submission for %s: %s", symbol, exc
+            )
+            return False
+        return True
+
+    async def _check_native_scale_in_stop(self, executor, position, quantity, price):
+        if position.mode != "live" or not self._native_ladder_executor(executor):
+            return True
+        from bot_module.exchanges.native.position_lifecycle import inspect_exposure
+
+        symbol = position.symbol
+        market_type = self._market_type_for_position(position)
+        current = self._active_position_get(symbol, market_type)
+        if (
+            not current
+            or current.status != "OPEN"
+            or current.entry_client_order_id != position.entry_client_order_id
+        ):
+            return False
+        no_stop = self._position_is_intentional_no_sl_mode(current)
+        sl_ref, sl_algo = current.current_sl_order_id, current.is_sl_algo_order
+        if not no_stop and (
+            not sl_ref
+            or current.sl_placement_initiated
+            or current.sl_replacement_in_progress
+        ):
+            logger.warning(
+                "Native ladder/scale-in held until a stop is armed for %s", symbol
+            )
+            return False
+        amount = Decimal(str(current.remaining_quantity))
+        if current.direction == SignalDirection.SHORT:
+            amount = -amount
+        try:
+            average = Decimal(
+                str(current.managed_native_entry_price or current.entry_price)
+            )
+            if (
+                not amount.is_finite()
+                or not amount
+                or not average.is_finite()
+                or average <= 0
+            ):
+                return False
+            exposure = amount, average
+            if no_stop:
+                owner, evidence = self.trading_checkpoint
+                observed, _ = await inspect_exposure(
+                    evidence, owner.account_scope, symbol
+                )
+                if observed != exposure:
+                    return False
+            else:
+                await executor.signed_stop_price(symbol, sl_ref, sl_algo, exposure)
+        except Exception as exc:
+            self._pause_native_read_failure(executor, exc)
+            logger.warning(
+                "Native ladder/scale-in held: exposure or stop unverified for %s",
+                symbol,
+            )
+            return False
+        if not await self._check_risex_entry_stop(
+            executor,
+            symbol,
+            current.remaining_quantity + quantity,
+            price,
+            current.current_sl_price,
+            no_stop=no_stop,
+        ):
+            return False
+        # Do not place a sibling for a position retired or resized during the read.
+        return (
+            self._active_position_get(symbol, market_type) is current
+            and current.status == "OPEN"
+            and abs(amount) == Decimal(str(current.remaining_quantity))
+            and average
+            == Decimal(str(current.managed_native_entry_price or current.entry_price))
+            and current.current_sl_order_id == sl_ref
+            and current.is_sl_algo_order == sl_algo
+            and not current.sl_placement_initiated
+            and not current.sl_replacement_in_progress
+        )
+
+    async def _place_ladder_entry(self, executor, order_params):
+        if not self._native_ladder_executor(executor):
+            return await executor.place_order(**order_params), False
+
+        from bot_module.trading_ownership import TradingWriteBlocked
+
+        try:
+            return await executor.place_order(**order_params), False
+        except (TradingWriteBlocked, TimeoutError) as exc:
+            # The owner's journal/fence controls any outstanding outcome. Stop
+            # without retrying or discarding earlier acknowledged siblings.
+            logger.warning(
+                "Native ladder stopped for %s: %s", order_params["symbol"], exc
+            )
+            return None, True
+
+    async def _record_native_ladder_ack(self, executor, position, family, info):
+        """Register each sibling as it is acknowledged, not after the batch."""
+        symbol = position.symbol
+        market_type = self._market_type_for_position(position)
+        ref = str(info.order_id if family == "dca" else info["order_id"])
+        if not ref or ref == "None":
+            await self.trading_checkpoint[0].quarantine()
+            return False
+        async with self._get_lock_for_position(symbol, market_type):
+            current = self._active_position_get(symbol, market_type)
+            if (
+                current
+                and current.status == "OPEN"
+                and current.entry_client_order_id == position.entry_client_order_id
+            ):
+                refs = (
+                    current.dca_order_ids if family == "dca" else current.grid_order_ids
+                )
+                tracked = (
+                    current.dca_orders
+                    if family == "dca"
+                    else current.grid_pending_orders
+                )
+                if ref not in map(str, refs):
+                    refs.append(ref)
+                    tracked.append(info)
+                return True
+
+        # The venue acknowledgement can lag a close callback. Do not attach
+        # it to a replacement position, and never cancel unrelated orders.
+        try:
+            ref_key = (symbol, False, ref)
+            positions, remaining = await executor.contain_quarantine({ref_key})
+            if ref_key not in remaining and symbol not in positions:
+                return False
+        except Exception:
+            logger.warning(
+                "Late native ladder acknowledgement requires reconciliation",
+                exc_info=True,
+            )
+        await self.trading_checkpoint[0].quarantine()
+        return False
+
+    @staticmethod
     def _executor_is_spot(executor: Any) -> bool:
         return "spot" in str(getattr(executor, "market_type", "")).lower()
 
@@ -1058,7 +1275,11 @@ class TradingController:
 
     def _queue_current_screener_snapshot(self) -> bool:
         """Reuses the latest screener snapshot to re-apply dynamic symbol limits immediately."""
-        if not self.full_screener_list or self._screener_update_queue.full():
+        if (
+            not config.SCREENER_BACKGROUND_ENABLED
+            or not self.full_screener_list
+            or self._screener_update_queue.full()
+        ):
             return False
         try:
             self._screener_update_queue.put_nowait(
@@ -1195,13 +1416,40 @@ class TradingController:
         # Load initial symbol selection config
         await self.load_symbol_selection_config()
 
-        await self._load_runtime_state()
+        checkpoint_owner, evidence = getattr(self, "trading_checkpoint", (None, None))
+        if checkpoint_owner:
+            from bot_module.trading_ownership import (
+                TradingWriteBlocked,
+                recover_partial_exit_checkpoint,
+            )
+
+            await checkpoint_owner.reconcile_pending(evidence)
+            snapshot = await checkpoint_owner.load_checkpoint()
+            recovery = None
+            try:
+                await evidence.verify_checkpoint(snapshot)
+            except TradingWriteBlocked:
+                executor = self._executor_for_market_type("futures_usdtm", mode="live")
+                repaired = await recover_partial_exit_checkpoint(
+                    evidence, executor, snapshot
+                )
+                recovery = (snapshot, repaired)
+                snapshot = repaired
+            self._restoring_trading_checkpoint = True
+            try:
+                await self._load_runtime_state(snapshot, verified=True)
+            finally:
+                self._restoring_trading_checkpoint = False
+            await checkpoint_owner.start(evidence, recovery=recovery)
+        else:
+            await self._load_runtime_state()
 
         # Seed exact per-config realized PnL for cards (fail-open).
         await self._seed_realized_pnl_by_config()
 
         # Synchronization with the exchange (picking up "lost" positions and removing closed ones)
-        await self._reconcile_positions_with_exchange()
+        if not checkpoint_owner:
+            await self._reconcile_positions_with_exchange()
 
         if self.realtime_ml_logger:
             self.realtime_ml_logger.start()
@@ -1209,6 +1457,10 @@ class TradingController:
         self.trade_logger.start()
         await self.rm.initialize_balance()
         await self.consumer.start()
+        if checkpoint_owner and (
+            self.running_strategy_instances or self._active_positions
+        ):
+            await self._update_monitored_symbols()
         executors_for_stream = [
             self.executors.get("live"),
             *self.market_executors.values(),
@@ -1308,9 +1560,10 @@ class TradingController:
         )
 
         # Start the dynamic symbol selection loop
-        self._dynamic_symbol_selection_task = self.loop.create_task(
-            self._dynamic_symbol_selection_loop(), name="DynamicSymbolSelectionLoop"
-        )
+        if config.SCREENER_BACKGROUND_ENABLED:
+            self._dynamic_symbol_selection_task = self.loop.create_task(
+                self._dynamic_symbol_selection_loop(), name="DynamicSymbolSelectionLoop"
+            )
 
         # Start the periodic equity recording loop for paper mode dashboard
         self._equity_recording_task = self.loop.create_task(
@@ -1433,6 +1686,7 @@ class TradingController:
             self._redis_hft_listener_task,  # Add HFT listener
             self._dynamic_symbol_selection_task,  # Add the new task here
             self._equity_recording_task,  # Equity recording task
+            getattr(self, "_native_read_retry_task", None),
         ]
         logger.info(f"Attempting to cancel {len(tasks_to_cancel)} background tasks...")
         for task in tasks_to_cancel:
@@ -1571,6 +1825,8 @@ class TradingController:
                         logger.info(f"Received command '{command_type}' via Redis.")
 
                         if command_type == "START_STRATEGY":
+                            if getattr(self, "_runner_routes_start", False):
+                                continue
                             # Timing only - no behaviour change. The API waits
                             # BOT_COMMAND_ACK_TIMEOUT_SECONDS (30s) for this ack,
                             # and on the 1000-user stand ~half of the starts
@@ -1581,9 +1837,13 @@ class TradingController:
                             # tell whether the handler is slow (kline warmup,
                             # DB) or the ack is lost, so log the elapsed time.
                             _start_cmd_t0 = time.monotonic()
-                            start_applied = await self._handle_start_strategy_command(
-                                payload
-                            )
+                            self._runner_start_in_progress = True
+                            try:
+                                start_applied = (
+                                    await self._handle_start_strategy_command(payload)
+                                )
+                            finally:
+                                self._runner_start_in_progress = False
                             _start_cmd_elapsed = time.monotonic() - _start_cmd_t0
                             if _start_cmd_elapsed > 1.0:
                                 logger.info(
@@ -1665,6 +1925,11 @@ class TradingController:
                             # Hedge race closes pass their own reason (HEDGE_RACE:*)
                             # so the receiving leg does not re-broadcast.
                             close_reason = payload.get("reason") or "MANUAL_CLOSE_API"
+                            if payload.get("hedge_group_id") and (
+                                payload["hedge_group_id"]
+                                != (position.signal_details or {}).get("hedge_group_id")
+                            ):
+                                continue
                             logger.info(
                                 f"Processing CLOSE_POSITION command for {symbol_to_close} from user {user_id_from_cmd} (reason={close_reason})."
                             )
@@ -2183,9 +2448,7 @@ class TradingController:
 
         norm_sym = _norm(symbol)
         return any(
-            _norm(s) == norm_sym
-            for s in config_dict.get("symbols") or []
-            if str(s)
+            _norm(s) == norm_sym for s in config_dict.get("symbols") or [] if str(s)
         )
 
     async def _find_running_instance_by_symbol(
@@ -2258,7 +2521,9 @@ class TradingController:
                 return True
         return False
 
-    async def _handle_start_strategy_command(self, payload: dict):
+    async def _handle_start_strategy_command(
+        self, payload: dict, *, runtime_checkpoint=None
+    ):
         """Processes the command to start a strategy instance.
 
         Returns True when the strategy was started (or was already running),
@@ -2400,6 +2665,9 @@ class TradingController:
                 )
                 return False
 
+            if runtime_checkpoint is not None:
+                instance.restore_runtime_checkpoint(runtime_checkpoint)
+
             # Adding start time to payload
             payload["started_at"] = datetime.now(timezone.utc).isoformat()
 
@@ -2421,7 +2689,8 @@ class TradingController:
         # each burning the full ack timeout). A failure here must not silence
         # the acknowledgement.
         try:
-            await self._update_monitored_symbols()
+            if not getattr(self, "_restoring_trading_checkpoint", False):
+                await self._update_monitored_symbols()
             await self._save_runtime_state()
         except Exception as e_bookkeeping:
             logger.error(
@@ -2654,6 +2923,8 @@ class TradingController:
         pair_info["symbol"] = symbol
         pair_info["strategy_config_id"] = config_id
         pair_info["market_type"] = market_type
+        pair_info["trading_webhook_event"] = payload.get("event_id")
+        pair_info["trading_webhook"] = True
 
         payload_price = payload.get("price")
         if isinstance(payload_price, (int, float)):
@@ -3013,7 +3284,20 @@ class TradingController:
                         f"{log_prefix} Executor for market '{position_market_type}' not found. Cannot scale in."
                     )
                     return
+                if getattr(executor, "durable_order_ids", False) is True:
+                    from bot_module.trading_ownership import scale_in_order_id
 
+                    scale_in_order_params["order_type"] = scale_in_order_params.pop(
+                        "type"
+                    )
+                    scale_in_order_params["newClientOrderId"] = scale_in_order_id(
+                        position.entry_client_order_id, pair_info
+                    )
+
+                if not await self._check_native_scale_in_stop(
+                    executor, position, new_quantity, current_price
+                ):
+                    return
                 scale_in_order_response = await executor.place_order(
                     **scale_in_order_params
                 )
@@ -3443,11 +3727,18 @@ class TradingController:
 
             # Pass 2: DYNAMIC mode running instances
             if not assigned_config_id:
-                for cfg_id, (instance, cfg_dict) in self.running_strategy_instances.items():
-                    if (cfg_dict.get("symbol_selection_mode") or "STATIC").upper() == "DYNAMIC":
+                for cfg_id, (
+                    instance,
+                    cfg_dict,
+                ) in self.running_strategy_instances.items():
+                    if (
+                        cfg_dict.get("symbol_selection_mode") or "STATIC"
+                    ).upper() == "DYNAMIC":
                         assigned_config_id = self._source_config_id(cfg_dict) or cfg_id
                         assigned_strategy_name = (
-                            instance.NAME or cfg_dict.get("name") or "VisualBuilderStrategy"
+                            instance.NAME
+                            or cfg_dict.get("name")
+                            or "VisualBuilderStrategy"
                         )
                         logger.info(
                             f"Adopt:{symbol}: Matched dynamic running strategy instance '{assigned_strategy_name}' (config_id={assigned_config_id})."
@@ -3965,11 +4256,1399 @@ class TradingController:
             return True
         return False
 
+    @staticmethod
+    def _native_ladder_executor(executor):
+        from bot_module.exchanges.native.order_evidence import NativeOrderEvidence
+
+        return isinstance(getattr(executor, "evidence", None), NativeOrderEvidence)
+
+    @classmethod
+    def _native_testnet_executor(cls, executor):
+        return (
+            cls._native_ladder_executor(executor)
+            and getattr(getattr(executor.evidence, "network", None), "name", None)
+            == "testnet"
+        )
+
+    def _native_trading_read_paused(self, executor=None):
+        managed = getattr(self, "trading_checkpoint", None)
+        if not managed or getattr(managed[0], "native_read_paused", False) is not True:
+            return False
+        if executor is None:
+            executor = self._executor_for_market_type("futures_usdtm", mode="live")
+        return self._native_ladder_executor(executor)
+
+    def _notify_native_read_pause(self, description, action, *, recovered=False):
+        notifier = getattr(self, "telegram_notifier", None)
+        if not notifier:
+            return
+
+        async def notify():
+            try:
+                await notifier.bot_error(
+                    description,
+                    module_function="Native account verification",
+                    action_taken=action,
+                    chat_id=self.user_telegram_chat_id,
+                    api_key_name=self.api_key_name,
+                    severity="info" if recovered else "warning",
+                )
+            except Exception:
+                logger.warning(
+                    "Native read availability notification failed", exc_info=True
+                )
+
+        self.loop.create_task(
+            notify(), name=f"NativeReadPauseNotification_{self.api_key_id}"
+        )
+
+    def _pause_native_read_failure(self, executor, error):
+        """An unavailable read is UNKNOWN, never evidence of absent protection."""
+        from bot_module.exchanges.native.catalog import NativeReadUnavailable
+
+        managed = getattr(self, "trading_checkpoint", None)
+        if not (
+            managed
+            and self._native_ladder_executor(executor)
+            and isinstance(error, NativeReadUnavailable)
+        ):
+            return False
+        owner, _ = managed
+        owner.pause_native_reads()
+        if getattr(owner, "native_read_paused", False) is not True:
+            return False
+        if self.__dict__.get("_native_read_pause_state") is None:
+            now = time.monotonic()
+            self._native_read_pause_state = {
+                "started": now,
+                "next": now + 2,
+                "delay": 2.0,
+                "warning_at": now,
+            }
+            logger.warning(
+                "Native account reads unavailable for key %s; writes paused, "
+                "existing exchange orders retained. Awaiting exact reconciliation.",
+                self.api_key_id,
+            )
+            self._notify_native_read_pause(
+                "Exchange account reads temporarily unavailable. Position protection cannot be rechecked.",
+                "No new or replacement orders will be submitted while reads are unavailable. "
+                "Existing exchange orders are left in place; retrying independently.",
+            )
+        return True
+
+    async def _defer_native_read_failure(self, executor, error):
+        """A read outage stays unknown even after a durable hard fence."""
+        from bot_module.exchanges.native.catalog import NativeReadUnavailable
+
+        if self._pause_native_read_failure(executor, error):
+            return True
+        managed = getattr(self, "trading_checkpoint", None)
+        if not (
+            managed
+            and self._native_ladder_executor(executor)
+            and isinstance(error, NativeReadUnavailable)
+            and await managed[0].is_quarantined()
+        ):
+            return False
+        # A quarantined owner intentionally cannot enter the normal
+        # read-pause/resume state. Preserve that fence without throwing a
+        # temporary read error out of each periodic protection check.
+        now = time.monotonic()
+        if now >= getattr(self, "_native_fenced_read_warning_after", 0.0):
+            self._native_fenced_read_warning_after = now + 30.0
+            logger.warning(
+                "Native account reads remain unavailable for fenced key %s; "
+                "retaining quarantine and existing protection pending exact evidence",
+                self.api_key_id,
+            )
+        return True
+
+    async def _capture_native_live_checkpoint(self):
+        snapshot = await self._capture_runtime_state()
+        snapshot["active_positions"] = {
+            key: value
+            for key, value in snapshot["active_positions"].items()
+            if value.get("mode") == "live"
+        }
+        return snapshot
+
+    def _maybe_retry_native_read_pause(self, now=None):
+        if not self._native_trading_read_paused():
+            return
+        now = time.monotonic() if now is None else now
+        state = self.__dict__.get("_native_read_pause_state")
+        if state is None:
+            # The owner may have paused at its preflight reservation boundary.
+            state = self._native_read_pause_state = {
+                "started": now,
+                "next": now + 2,
+                "delay": 2.0,
+                "warning_at": now,
+            }
+            logger.warning(
+                "Native preflight paused for key %s; existing exchange orders retained",
+                self.api_key_id,
+            )
+            self._notify_native_read_pause(
+                "An exchange preflight read became unavailable before a new order could be sent.",
+                "Existing exchange orders retained; trading writes paused until exact reconciliation.",
+            )
+        task = getattr(self, "_native_read_retry_task", None)
+        if now >= state["next"] and (task is None or task.done()):
+            self._native_read_retry_task = self.loop.create_task(
+                self._retry_native_read_pause(),
+                name=f"NativeReadReconcile_{self.api_key_id}",
+            )
+
+    async def _retry_native_read_pause(self):
+        """Resume only after exact full-account, same-generation verification."""
+        from bot_module.exchanges.native.catalog import NativeReadUnavailable
+        from bot_module.trading_ownership import TradingWriteBlocked
+
+        if not self._native_trading_read_paused():
+            return
+        owner, evidence = self.trading_checkpoint
+        state = self._native_read_pause_state
+        try:
+            # No exchange writes while this probe is running; the owner also
+            # checks every pending journal operation and both complete reads.
+            async with asyncio.timeout(16):
+                if (
+                    getattr(self, "_native_entry_recovery", None)
+                    or getattr(self, "_native_exit_prechecks", None)
+                    or getattr(self, "_native_tp_cleanups", None)
+                ):
+                    raise NativeReadUnavailable(
+                        "A native reconciliation still owns the runtime snapshot"
+                    )
+                snapshot = await self._capture_native_live_checkpoint()
+                restored = await owner.resume_native_reads(
+                    evidence,
+                    snapshot,
+                    snapshot_current=self._capture_native_live_checkpoint,
+                )
+            if not restored:
+                raise NativeReadUnavailable(
+                    "Native account read pause is not yet reconciled"
+                )
+        except (NativeReadUnavailable, TimeoutError):
+            now = time.monotonic()
+            state["delay"] = min(30.0, state["delay"] * 2)
+            state["next"] = now + state["delay"]
+            if now - state["warning_at"] >= 120:
+                state["warning_at"] = now
+                logger.warning(
+                    "Native account read outage continues for key %s (%ds); writes remain paused",
+                    self.api_key_id,
+                    int(now - state["started"]),
+                )
+                self._notify_native_read_pause(
+                    "Exchange account verification remains unavailable.",
+                    "Existing orders were not canceled due to the outage. "
+                    "New writes remain blocked; review the position directly on the exchange if necessary.",
+                )
+            return
+        except TradingWriteBlocked:
+            # A completed, consistent observation or unresolved mutation
+            # genuinely conflicts with our checkpoint. Existing strict
+            # quarantine applies, not an automatic re-enable or order repair.
+            logger.error(
+                "Native checkpoint conflicts after read recovery for key %s",
+                self.api_key_id,
+            )
+            await owner.quarantine()
+            if await owner.is_quarantined():
+                snapshot = await self._capture_native_live_checkpoint()
+                executor = self._executor_for_market_type("futures_usdtm", mode="live")
+                for item in snapshot["active_positions"].values():
+                    await self._reconcile_native_position_exit(
+                        executor,
+                        item["symbol"],
+                        item["market_type"],
+                        already_fenced=True,
+                    )
+                await self._contain_managed_quarantine(snapshot["active_positions"])
+            self._native_read_pause_state = None
+            return
+        except Exception:
+            # Unexpected exceptions are not an affirmative flat/stop read.
+            state["next"] = time.monotonic() + 30
+            logger.warning(
+                "Native outage reconciliation inconclusive; writes remain paused",
+                exc_info=True,
+            )
+            return
+
+        self._native_read_pause_state = None
+        logger.info(
+            "Native account reads recovered for key %s; exact obligations and journal verified",
+            self.api_key_id,
+        )
+        self._notify_native_read_pause(
+            "Exchange connection recovered.",
+            "Position, protective orders and tracked ladder verified; normal strategy processing resumed.",
+            recovered=True,
+        )
+
+    async def _recover_native_entries(
+        self, executor, symbol, market_type, *, attempts=1
+    ):
+        """Restore exact entry fills; None means defer while an owner's write is busy."""
+        from bot_module.exchanges.native.strategy_lifecycle import (
+            RESTING,
+            TERMINAL,
+            recover_entries,
+        )
+
+        key = self._position_key(symbol, market_type)
+        inflight = self.__dict__.setdefault("_native_entry_recovery", set())
+        if key in inflight:
+            return False
+        inflight.add(key)
+        lock = self._get_lock_for_position(symbol, market_type)
+        protection_pending = False
+        fence = AsyncExitStack()
+        try:
+            # A proved entry increment is not fully safe until the resized
+            # stop and replacement TP are confirmed. Do not let another
+            # strategy add risk during bounded reconciliation of those reads.
+            try:
+                await fence.enter_async_context(
+                    self.trading_checkpoint[0].hold_native_exit_check()
+                )
+            except TimeoutError:
+                # An in-progress durable write still owns the account. No
+                # fill state has changed here; ask the watchdog/checkpoint
+                # reconciliation to defer this observation without fencing.
+                return None
+            async with lock:
+                position = self._active_position_get(symbol, market_type)
+                if (
+                    not position
+                    or position.mode != "live"
+                    or position.status != "OPEN"
+                    or position.sl_placement_initiated
+                    or position.sl_replacement_in_progress
+                    or getattr(position, "dca_grid_init_in_progress", False)
+                ):
+                    return False
+                entries = {
+                    str(order.order_id): order
+                    for order in position.dca_orders
+                    if order.status in RESTING and order.order_id
+                }
+                grids = {
+                    str(order["order_id"]): order
+                    for order in position.grid_pending_orders
+                    if order["status"] in RESTING and order.get("order_id")
+                }
+                markets = self.__dict__.setdefault("_native_pending_scale_ins", {}).get(
+                    key, {}
+                )
+                market_refs = {
+                    ref: order
+                    for ref, order in markets.items()
+                    if order.get("entry_ref") == position.entry_client_order_id
+                }
+                orders = [order.to_dict() for order in entries.values()]
+                orders.extend(grids.values())
+                orders.extend(market_refs.values())
+                if not orders:
+                    return False
+                for attempt in range(attempts):
+                    result = await recover_entries(
+                        executor,
+                        symbol=symbol,
+                        long=position.direction == SignalDirection.LONG,
+                        size=position.remaining_quantity,
+                        average=position.managed_native_entry_price
+                        or position.entry_price,
+                        orders=orders,
+                        journal=position.managed_scale_in_fills,
+                    )
+                    if result is not None:
+                        break
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(0.35)
+                else:
+                    return False
+                prior_entry = Decimal(str(position.entry_price))
+                total_delta = sum(change.delta for change in result.changes)
+                if total_delta:
+                    protection_pending = True
+                    position.entry_price = float(result.average)
+                    position.managed_native_entry_price = str(result.average)
+                    position.remaining_quantity = float(result.size)
+                    position.initial_quantity += float(total_delta)
+                for change in result.changes:
+                    final = change.status in TERMINAL
+                    position.managed_scale_in_fills[change.reference] = {
+                        "quantity": str(change.cumulative),
+                        "value": str(change.notional),
+                        "final": final,
+                    }
+                    if change.reference in entries:
+                        item = entries[change.reference]
+                        item.status = change.status
+                        if change.delta:
+                            item.fill_price = float(change.notional / change.cumulative)
+                    if change.reference in grids:
+                        grids[change.reference]["status"] = change.status
+                    if final:
+                        markets.pop(change.reference, None)
+                        if change.cumulative and position.dca_active_sos is not None:
+                            position.dca_active_sos += 1
+                    if change.delta:
+                        position._is_averaging_down = (
+                            change.delta_price < prior_entry
+                            if position.direction == SignalDirection.LONG
+                            else change.delta_price > prior_entry
+                        )
+                        self._append_execution_event(
+                            position,
+                            event_type="ENTRY",
+                            execution_type="SCALE_IN",
+                            price=float(change.delta_price),
+                            quantity=float(change.delta),
+                            client_order_id=change.client_ref,
+                            native_fill_ref=f"entry:{change.reference}:{change.cumulative.normalize()}",
+                        )
+                if not total_delta:
+                    return True
+                position.scale_in_triggered = None
+                trigger = position.current_sl_price
+                tracked_take_profit = any(
+                    tp.order_id and tp.status == "PENDING"
+                    for tp in position.partial_tp_orders
+                )
+
+            if not trigger or not await self._replace_stop_loss(
+                symbol, trigger, market_type
+            ):
+                owner, _ = self.trading_checkpoint
+                await owner.quarantine()
+                logger.error(
+                    "Native position %s changed size without confirmed replacement protection",
+                    symbol,
+                )
+                return False
+            # A competing replacement cannot be treated as confirmation.
+            await executor.signed_stop_price(
+                symbol,
+                position.current_sl_order_id,
+                position.is_sl_algo_order,
+                (
+                    result.size
+                    if position.direction == SignalDirection.LONG
+                    else -result.size,
+                    result.average,
+                ),
+                settle_read=True,
+            )
+            protection_pending = False
+            refreshed = await self._update_tp_after_scale_in(symbol, market_type)
+            if (
+                not refreshed
+                and tracked_take_profit
+                and self._native_testnet_executor(executor)
+                and self._native_trading_read_paused(executor)
+            ):
+                # The stop now covers the larger exposure, but a failed TP
+                # read/recalculation cannot be resumed as a fully matched
+                # strategy checkpoint with the obsolete smaller TP.
+                await self.trading_checkpoint[0].quarantine()
+                logger.error(
+                    "Native position %s is protected but TP replacement remains unconfirmed",
+                    symbol,
+                )
+            return bool(refreshed) if self._native_testnet_executor(executor) else True
+        except asyncio.CancelledError:
+            if protection_pending:
+                await asyncio.shield(self.trading_checkpoint[0].quarantine())
+            raise
+        except Exception as exc:
+            if protection_pending:
+                await self.trading_checkpoint[0].quarantine()
+            else:
+                self._pause_native_read_failure(executor, exc)
+            logger.warning(
+                "Native entry reconciliation could not confirm %s",
+                symbol,
+                exc_info=True,
+            )
+            return False
+        finally:
+            await fence.aclose()
+            inflight.discard(key)
+
+    async def _try_native_exit_before_quarantine(
+        self,
+        executor,
+        symbol,
+        market_type,
+        *,
+        expected_position=None,
+        terminal_tp=None,
+    ):
+        """An indexed TP may trail an authoritative flat position by seconds."""
+        owner, _ = self.trading_checkpoint
+        key = self._position_key(symbol, market_type)
+        checks = self.__dict__.setdefault("_native_exit_prechecks", set())
+        if key in checks:
+            return True  # The first check is bounded and retains the write fence.
+        checks.add(key)
+        try:
+            async with owner.hold_native_exit_check():
+                return bool(
+                    await self._reconcile_native_position_exit(
+                        executor,
+                        symbol,
+                        market_type,
+                        before_fence=True,
+                        expected_position=expected_position,
+                        terminal_tp=terminal_tp,
+                    )
+                )
+        except TimeoutError:
+            return False
+        except Exception as exc:
+            if await self._defer_native_read_failure(executor, exc):
+                return True
+            raise
+        finally:
+            checks.discard(key)
+
+    async def _reconcile_native_position_exit(
+        self,
+        executor,
+        symbol,
+        market_type,
+        *,
+        manual_reason=None,
+        before_fence=False,
+        already_fenced=False,
+        expected_position=None,
+        terminal_tp=None,
+    ):
+        """Update the live view without inventing a fill for an absent position."""
+        from bot_module.exchanges.native.position_lifecycle import (
+            TERMINAL,
+            inspect_exposure,
+            matching_order,
+            prove_close,
+        )
+
+        owner, evidence = self.trading_checkpoint
+        key = self._position_key(symbol, market_type)
+        running = self.__dict__.setdefault("_native_exit_reconciles", set())
+        if key in running:
+            # A normal/manual reconcile may not own the bounded precheck hold.
+            # For an exact terminal TP, don't assume that unrelated work has
+            # settled it. Keep the current hold and wait for that task briefly.
+            if terminal_tp is None:
+                return before_fence
+            for _ in range(12):
+                if (
+                    self._active_position_get(symbol, market_type)
+                    is not expected_position
+                ):
+                    return True
+                if key not in running:
+                    break
+                await asyncio.sleep(0.25)
+            else:
+                return False
+        running.add(key)
+        lock = self._get_lock_for_position(symbol, market_type)
+        try:
+            async with lock:
+                position = self._active_position_get(symbol, market_type)
+                if expected_position is not None and position is not expected_position:
+                    return before_fence
+                if not position or position.status not in {
+                    "OPEN",
+                    "CLOSING",
+                    "NATIVE_EXIT_UNVERIFIED",
+                }:
+                    return
+                if (
+                    position.sl_placement_initiated
+                    or position.sl_replacement_in_progress
+                    or key in getattr(self, "_native_entry_recovery", ())
+                ):
+                    return
+                entry_oid = str(position.entry_order_id or "")
+                entry_cid = position.entry_client_order_id
+                long = position.direction == SignalDirection.LONG
+                expected = Decimal(str(position.remaining_quantity))
+                if not entry_oid or expected <= 0:
+                    return
+                previous_tp = dict(position.managed_tp_fills)
+                previous_sl = dict(position.managed_stop_fills)
+                if terminal_tp is not None and not self._native_terminal_tp_candidate(
+                    position,
+                    terminal_tp[0],
+                    terminal_tp[1],
+                    executor,
+                ):
+                    return False
+                tp_refs = {
+                    str(tp.order_id)
+                    for tp in position.partial_tp_orders
+                    if tp.order_id and tp.status != "FILLED"
+                }
+                stop_ref = position.current_sl_order_id
+                stop_algo = position.is_sl_algo_order
+                tracked_entries = {
+                    (symbol, False, str(order["order_id"]))
+                    for order in [
+                        *(d.to_dict() for d in position.dca_orders),
+                        *position.grid_pending_orders,
+                    ]
+                    if order.get("order_id")
+                    and order["status"] in {"PENDING", "NEW", "PARTIALLY_FILLED"}
+                }
+                close_ref = position.managed_native_close_order_id
+                close_reason = position.exit_reason if close_ref else None
+
+            # A still-open position is not eligible for a settlement wait.
+            # Keep a bounded proof deadline, with a separate budget for exact
+            # sibling cancels only after an authoritative flat observation.
+            if before_fence:
+                try:
+                    async with asyncio.timeout(_NATIVE_EXIT_PROOF_SECONDS) as deadline:
+                        proof = await self._await_native_flat_exit(
+                            executor,
+                            evidence,
+                            owner.account_scope,
+                            position,
+                            symbol,
+                            market_type,
+                            entry_oid,
+                            long,
+                            expected,
+                            tp_refs,
+                            previous_tp,
+                            stop_ref,
+                            stop_algo,
+                            previous_sl,
+                            close_ref,
+                            close_reason,
+                            tracked_entries,
+                            deadline,
+                            terminal_tp=terminal_tp,
+                        )
+                except TimeoutError:
+                    return False
+                if proof is None:
+                    async with lock:
+                        return (
+                            self._active_position_get(symbol, market_type)
+                            is not position
+                        )
+                await self._handle_final_exit(
+                    symbol,
+                    proof.reason,
+                    float(proof.price),
+                    float(proof.fee),
+                    proof.asset,
+                    proof.reference,
+                    proof.client_ref,
+                    market_type=market_type,
+                    price_source="native_execution_history",
+                    closed_quantity=float(proof.quantity),
+                    expected_native_entry=entry_cid,
+                    expected_native_position=position,
+                )
+                async with lock:
+                    return (
+                        self._active_position_get(symbol, market_type) is not position
+                    )
+
+            close_side = "SELL" if long else "BUY"
+            native_testnet = self._native_testnet_executor(executor)
+            attempt = "native-manual"
+
+            async def recorded_close(client_id):
+                from bot_module.exchanges.native.execution import IndeterminateOrder
+
+                if not await owner.recorded_place_intent(symbol, client_id):
+                    return None
+                try:
+                    result = await evidence.terminal_hedge_order(symbol, client_id)
+                except IndeterminateOrder:
+                    return None
+                if (
+                    result.get("side") != close_side
+                    or result.get("reduceOnly") is not True
+                    or Decimal(result["origQty"]) != expected
+                ):
+                    raise RuntimeError(
+                        "Native close history does not match the closing request"
+                    )
+                return result
+
+            exposure, orders = await inspect_exposure(
+                evidence, owner.account_scope, symbol
+            )
+            if native_testnet and close_ref and (manual_reason or exposure is None):
+                last = matching_order(
+                    await executor.fetch_order_event(symbol, close_ref),
+                    symbol,
+                    close_ref,
+                    close_side,
+                    reduce_only=True,
+                )
+                if (
+                    last
+                    and last["X"] in {"CANCELED", "EXPIRED", "REJECTED"}
+                    and Decimal(last["z"]) == 0
+                    and Decimal(last["q"]) == expected
+                ):
+                    attempt = ["confirmed-zero-fill", close_ref]
+            if exposure is not None:
+                async with lock:
+                    current = self._active_position_get(symbol, market_type)
+                    if current is not position:
+                        return
+                    restore_display = current.status == "NATIVE_EXIT_UNVERIFIED"
+                    if restore_display:
+                        current.status = "OPEN"
+                if restore_display:
+                    await self._publish_state_to_redis()
+                if not manual_reason or close_ref and attempt == "native-manual":
+                    return
+                amount, _ = exposure
+                exact_entry = position.managed_native_entry_price
+                if amount != (expected if long else -expected) or (
+                    native_testnet
+                    and exact_entry is not None
+                    and exposure[1] != Decimal(exact_entry)
+                ):
+                    raise RuntimeError(
+                        "Native close exposure disagrees with the managed position"
+                    )
+                # Cancel only this strategy's known entries. Keep the previous
+                # protection active until an exact reduce-only fill is proved.
+                opening = {
+                    ref for ref, order in orders.items() if not (order[1] or order[2])
+                }
+                if not opening <= tracked_entries:
+                    raise RuntimeError("Unknown opening orders block native close")
+                if opening:
+                    await executor.contain_quarantine(opening)
+                    current_exposure, current_orders = await inspect_exposure(
+                        evidence, owner.account_scope, symbol
+                    )
+                    if current_exposure != exposure or any(
+                        not (order[1] or order[2]) for order in current_orders.values()
+                    ):
+                        raise RuntimeError("Native closing inventory did not settle")
+                # Each attempt has a stable owner-scoped ID. On restart a
+                # terminal lookup recovers an ack without re-sending it. If
+                # lookup is indeterminate, the durable journal still rejects
+                # a duplicate ID; only an exact previous zero permits a new ID.
+                close_cid = executor.ladder_order_id(entry_cid, "close", attempt)
+                response = await recorded_close(close_cid) if native_testnet else None
+                if response is None:
+                    if native_testnet:
+                        # Re-read after history and cancellation waits before
+                        # requesting a new bounded, reduce-only wire mutation.
+                        fresh_exposure, fresh_orders = await inspect_exposure(
+                            evidence,
+                            owner.account_scope,
+                            symbol,
+                        )
+                        if fresh_exposure != exposure or any(
+                            not (row[1] or row[2]) for row in fresh_orders.values()
+                        ):
+                            raise RuntimeError(
+                                "Native closing inventory changed before submission"
+                            )
+                    if native_testnet:
+                        async with lock:
+                            if (
+                                self._active_position_get(symbol, market_type)
+                                is not position
+                            ):
+                                return
+                            position.status = "CLOSING"
+                            position.exit_reason = manual_reason
+                        if not await owner.is_quarantined():
+                            await self._save_runtime_state()
+                    response = await executor.place_order(
+                        symbol,
+                        close_side,
+                        "MARKET",
+                        quantity=str(expected),
+                        reduceOnly=True,
+                        closePosition=True,
+                        newClientOrderId=close_cid,
+                    )
+                close_ref = str(response.get("orderId") or "")
+                if not close_ref:
+                    return
+                async with lock:
+                    if self._active_position_get(symbol, market_type) is not position:
+                        return
+                    position.managed_native_close_order_id = close_ref
+                    close_reason = position.exit_reason = manual_reason
+                if not native_testnet or not await owner.is_quarantined():
+                    await self._save_runtime_state()
+                exposure, orders = await inspect_exposure(
+                    evidence, owner.account_scope, symbol
+                )
+                if exposure is not None:
+                    return  # Only a later exact terminal zero-fill proof allows another IOC.
+            elif (
+                native_testnet
+                and position.exit_reason
+                and (not close_ref or attempt != "native-manual")
+            ):
+                # An IOC may have flattened the account before its HTTP ack.
+                # Prove the exact journalled client ID; never infer a fill.
+                close_cid = executor.ladder_order_id(entry_cid, "close", attempt)
+                response = await recorded_close(close_cid)
+                if response:
+                    close_ref = str(response["orderId"])
+                    close_reason = position.exit_reason
+
+            proof = None
+            opening = {ref for ref, row in orders.items() if not (row[1] or row[2])}
+            if opening <= tracked_entries:
+                try:
+                    entry = matching_order(
+                        await executor.fetch_order_event(symbol, entry_oid),
+                        symbol,
+                        entry_oid,
+                        "BUY" if long else "SELL",
+                        reduce_only=False,
+                    )
+                    if entry and entry["X"] in TERMINAL and Decimal(entry["z"]) > 0:
+                        candidates = {
+                            ref: ("TAKE_PROFIT", previous_tp.get(ref))
+                            for ref in tp_refs
+                        }
+                        if stop_ref:
+                            execution = (
+                                await evidence.stop_execution_ref(symbol, stop_ref)
+                                if stop_algo
+                                else stop_ref
+                            )
+                            if execution:
+                                candidates[str(execution)] = (
+                                    "STOP_LOSS",
+                                    previous_sl.get(str(stop_ref)),
+                                )
+                        if close_ref:
+                            candidates[str(close_ref)] = (
+                                close_reason or "MANUAL_CLOSE_API",
+                                None,
+                            )
+                        proof = await prove_close(
+                            executor,
+                            symbol=symbol,
+                            long=long,
+                            residual=expected,
+                            candidates=[
+                                (ref, reason, prior)
+                                for ref, (reason, prior) in candidates.items()
+                            ],
+                        )
+                except Exception:
+                    pass  # Delayed exact history is not a reason to book PnL.
+            if proof:
+                current_exposure, _ = await inspect_exposure(
+                    evidence, owner.account_scope, symbol
+                )
+                if current_exposure is not None:
+                    return
+                await self._handle_final_exit(
+                    symbol,
+                    proof.reason,
+                    float(proof.price),
+                    float(proof.fee),
+                    proof.asset,
+                    proof.reference,
+                    proof.client_ref,
+                    market_type=market_type,
+                    price_source="native_execution_history",
+                    closed_quantity=float(proof.quantity),
+                    expected_native_entry=entry_cid,
+                    expected_native_position=position,
+                )
+                return
+            # A consistent scoped flat read can update presentation even while
+            # terminal history is delayed. Check again after those slow reads
+            # so a stale flat snapshot cannot hide new exposure.
+            exposure, orders = await inspect_exposure(
+                evidence, owner.account_scope, symbol
+            )
+            if exposure is not None:
+                return
+            async with lock:
+                current = self._active_position_get(symbol, market_type)
+                if current is not position or current.remaining_quantity != float(
+                    expected
+                ):
+                    return
+                already_hidden = current.status == "NATIVE_EXIT_UNVERIFIED"
+                if not already_fenced:
+                    await owner.quarantine()
+                current.status = "NATIVE_EXIT_UNVERIFIED"
+            if not already_hidden:
+                await self._publish_state_to_redis()
+                logger.warning(
+                    "Native position view no longer reports %s; exit execution unverified",
+                    symbol,
+                )
+            opening = {ref for ref, row in orders.items() if not (row[1] or row[2])}
+            if exact_siblings := tracked_entries & opening:
+                await executor.contain_quarantine(exact_siblings)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if before_fence:
+                from bot_module.exchanges.native.catalog import NativeReadUnavailable
+
+                if isinstance(exc, NativeReadUnavailable):
+                    raise
+            elif manual_reason is None:
+                if await self._defer_native_read_failure(executor, exc):
+                    return
+            logger.warning(
+                "Native exit evidence remains unconfirmed for %s", symbol, exc_info=True
+            )
+        finally:
+            running.discard(key)
+
+    async def _await_native_flat_exit(
+        self,
+        executor,
+        evidence,
+        account_scope,
+        position,
+        symbol,
+        market_type,
+        entry_oid,
+        long,
+        expected,
+        tp_refs,
+        previous_tp,
+        stop_ref,
+        stop_algo,
+        previous_sl,
+        close_ref,
+        close_reason,
+        tracked_entries,
+        deadline,
+        *,
+        terminal_tp=None,
+    ):
+        from bot_module.exchanges.native.catalog import (
+            NativeReadUnavailable,
+            NativeVenueError,
+        )
+        from bot_module.trading_ownership import TradingWriteBlocked
+        from bot_module.exchanges.native.position_lifecycle import (
+            TERMINAL,
+            inspect_exposure,
+            matching_order,
+            prove_close,
+        )
+
+        if not (tp_refs or stop_ref or close_ref):
+            return None
+        cleaned_siblings = False
+        for attempt in range(12):
+            if self._active_position_get(symbol, market_type) is not position:
+                return None  # WS has already finalized; never process it twice.
+            if terminal_tp is not None and not self._native_terminal_tp_candidate(
+                position,
+                terminal_tp[0],
+                terminal_tp[1],
+                executor,
+            ):
+                return None
+            try:
+                exposure, orders = await inspect_exposure(
+                    evidence, account_scope, symbol
+                )
+            except NativeVenueError as exc:
+                if terminal_tp is None or not (
+                    isinstance(exc, NativeReadUnavailable)
+                    or str(exc) == "Native account snapshots disagree"
+                ):
+                    raise
+                if attempt == 11 and isinstance(exc, NativeReadUnavailable):
+                    raise
+                # The exact terminal event can arrive during the two account
+                # reads. Await a stable pair, never treat disagreement as flat.
+                if attempt < 11:
+                    await asyncio.sleep(0.5)
+                continue
+            if self._active_position_get(symbol, market_type) is not position:
+                return None
+            opening = {ref for ref, row in orders.items() if not (row[1] or row[2])}
+            if terminal_tp is not None:
+                if not opening <= tracked_entries or any(
+                    Decimal(str(orders[ref][-1])) != 0 for ref in opening
+                ):
+                    return None
+                if exposure is not None:
+                    # A terminal event may precede the scoped position read.
+                    # Only an unchanged original exposure can be delayed;
+                    # never wait on a different amount/entry or cancel while open.
+                    if (
+                        exposure[0] != (expected if long else -expected)
+                        or position.managed_native_entry_price is None
+                        or exposure[1] != Decimal(position.managed_native_entry_price)
+                    ):
+                        return None
+                    if attempt < 11:
+                        await asyncio.sleep(0.5)
+                    continue
+                tp_index, reported = terminal_tp
+                terminal_ref = str(reported["i"])
+                try:
+                    current = matching_order(
+                        await executor.fetch_order_event(symbol, terminal_ref),
+                        symbol,
+                        terminal_ref,
+                        "SELL" if long else "BUY",
+                        reduce_only=True,
+                    )
+                except NativeReadUnavailable:
+                    if attempt == 11:
+                        raise
+                    await asyncio.sleep(0.5)
+                    continue
+                if current is None:
+                    if attempt < 11:
+                        await asyncio.sleep(0.5)
+                    continue
+                # Require a fresh exact exchange order lookup before mutating
+                # any sibling inventory, not a WS status or flat read alone.
+                if not self._native_terminal_tp_terms(
+                    position, tp_index, current, executor
+                ):
+                    return None
+                if current["X"] not in TERMINAL:
+                    if attempt < 11:
+                        await asyncio.sleep(0.5)
+                    continue
+                if not self._native_terminal_tp_candidate(
+                    position, tp_index, current, executor
+                ):
+                    return None
+                try:
+                    fresh_exposure, fresh_orders = await inspect_exposure(
+                        evidence, account_scope, symbol
+                    )
+                except NativeReadUnavailable:
+                    if attempt == 11:
+                        raise
+                    await asyncio.sleep(0.5)
+                    continue
+                if (
+                    fresh_exposure is not None
+                    or fresh_orders != orders
+                    or self._active_position_get(symbol, market_type) is not position
+                    or not self._native_terminal_tp_candidate(
+                        position, tp_index, reported, executor
+                    )
+                ):
+                    return None
+            elif exposure is not None:
+                return None  # No delay for a watchdog's real exposure.
+            if opening:
+                if (
+                    cleaned_siblings
+                    or (attempt and terminal_tp is None)
+                    or not opening <= tracked_entries
+                ):
+                    return None  # Never cancel an unknown order to make the proof pass.
+                # These cancels may wait serially for chain and indexer proofs.
+                # Do not spend the trade-history budget on them. The owner
+                # continues to block new exposure through both bounded phases.
+                clock = asyncio.get_running_loop().time
+                deadline.reschedule(clock() + _NATIVE_EXIT_SIBLING_CLEANUP_SECONDS)
+                try:
+                    await executor.contain_quarantine(opening)
+                except NativeReadUnavailable as exc:
+                    if terminal_tp is not None:
+                        # A mutation's unconfirmed result is not a read-only
+                        # retry or evidence that its order was canceled.
+                        raise TradingWriteBlocked(
+                            "Terminal TP sibling cancel remained uncertain"
+                        ) from exc
+                    raise
+                cleaned_siblings = True
+                try:
+                    exposure, orders = await inspect_exposure(
+                        evidence, account_scope, symbol
+                    )
+                except NativeReadUnavailable:
+                    if terminal_tp is None or attempt == 11:
+                        raise
+                    await asyncio.sleep(0.5)
+                    continue
+                if (
+                    exposure is not None
+                    or self._active_position_get(symbol, market_type) is not position
+                    or any(not (row[1] or row[2]) for row in orders.values())
+                ):
+                    return None
+                deadline.reschedule(clock() + _NATIVE_EXIT_PROOF_SECONDS)
+            try:
+                entry = matching_order(
+                    await executor.fetch_order_event(symbol, entry_oid),
+                    symbol,
+                    entry_oid,
+                    "BUY" if long else "SELL",
+                    reduce_only=False,
+                )
+            except NativeReadUnavailable:
+                if terminal_tp is None or attempt == 11:
+                    raise
+                await asyncio.sleep(0.5)
+                continue
+            if entry and entry["X"] in TERMINAL and Decimal(entry["z"]) > 0:
+                candidates = [
+                    (ref, "TAKE_PROFIT", previous_tp.get(ref)) for ref in tp_refs
+                ]
+                if stop_ref and terminal_tp is None:
+                    actual = (
+                        await evidence.stop_execution_ref(symbol, stop_ref)
+                        if stop_algo
+                        else stop_ref
+                    )
+                    if actual:
+                        candidates.append(
+                            (str(actual), "STOP_LOSS", previous_sl.get(str(stop_ref)))
+                        )
+                if close_ref:
+                    candidates.append(
+                        (str(close_ref), close_reason or "MANUAL_CLOSE_API", None)
+                    )
+                if terminal_tp is not None:
+                    candidates = [
+                        item
+                        for item in candidates
+                        if item[0] == str(terminal_tp[1]["i"])
+                        and item[1] == "TAKE_PROFIT"
+                    ]
+                try:
+                    proof = await prove_close(
+                        executor,
+                        symbol=symbol,
+                        long=long,
+                        residual=expected,
+                        candidates=candidates,
+                    )
+                except NativeReadUnavailable:
+                    if terminal_tp is not None and attempt == 11:
+                        raise
+                    proof = None
+                except (NativeVenueError, TradingWriteBlocked):
+                    # Exact terminal fill metadata can lag the position view.
+                    # Retry reads only, within the outer deadline.
+                    proof = None
+                if proof:
+                    try:
+                        exposure, orders = await inspect_exposure(
+                            evidence, account_scope, symbol
+                        )
+                    except NativeReadUnavailable:
+                        if terminal_tp is None or attempt == 11:
+                            raise
+                        await asyncio.sleep(0.5)
+                        continue
+                    if (
+                        exposure is None
+                        and self._active_position_get(symbol, market_type) is position
+                        and (
+                            terminal_tp is None
+                            or self._native_terminal_tp_candidate(
+                                position,
+                                terminal_tp[0],
+                                terminal_tp[1],
+                                executor,
+                            )
+                        )
+                        and not any(not (row[1] or row[2]) for row in orders.values())
+                    ):
+                        return proof
+                    return None
+            if attempt < 11:
+                await asyncio.sleep(0.5)
+        return None
+
+    async def _cleanup_verified_native_tp(self, executor, symbol, cancel_refs):
+        """Never bulk-cancel native orders or claim success on a failed cancel."""
+        from bot_module.exchanges.native.position_lifecycle import inspect_exposure
+
+        owner, evidence = self.trading_checkpoint
+        async with owner.hold_native_exit_check():
+            exposure, orders = await inspect_exposure(
+                evidence, owner.account_scope, symbol
+            )
+            if exposure is not None or not orders.keys() <= cancel_refs:
+                return False
+            opening = {ref for ref, row in orders.items() if not (row[1] or row[2])}
+            if opening:
+                await executor.contain_quarantine(opening)
+            if not await owner.is_quarantined():
+                for ref, row in orders.items():
+                    if ref not in opening:
+                        await executor._cancel_for_replacement(
+                            ref[0], ref[2], None, ref[1]
+                        )
+            for attempt in range(4):
+                exposure, orders = await inspect_exposure(
+                    evidence, owner.account_scope, symbol
+                )
+                if exposure is not None or not orders.keys() <= cancel_refs:
+                    return False
+                if not orders:
+                    return True
+                if attempt < 3:
+                    await asyncio.sleep(0.25)
+            return False
+
+    async def _restore_flat_native_tp_if_proven(self):
+        receipt = getattr(self, "_native_testnet_closed_tp", None)
+        if not receipt:
+            return False
+        entry_ref, exit_ref, trade_uuid, deadline = receipt
+        if time.monotonic() > deadline:
+            self._native_testnet_closed_tp = None
+            return False
+        owner, evidence = self.trading_checkpoint
+        try:
+            if not await owner.is_quarantined():
+                return False
+            snapshot = await self._capture_runtime_state()
+            restored = await owner.restore_after_confirmed_testnet_tp(
+                evidence,
+                snapshot,
+                datetime.now(timezone.utc),
+                entry_ref=entry_ref,
+                exit_ref=exit_ref,
+                trade_uuid=trade_uuid,
+            )
+            if restored:
+                self._native_testnet_closed_tp = None
+                logger.info(
+                    "Reconciled a completed native Testnet TP without a wildcard cancel"
+                )
+            return restored
+        except Exception:
+            logger.warning(
+                "Native Testnet TP checkpoint remains fenced pending complete evidence",
+                exc_info=True,
+            )
+            return False
+
+    async def _contain_managed_quarantine(self, positions):
+        entry_refs = {
+            (position["symbol"], False, str(order["order_id"]))
+            for position in positions.values()
+            for family in ("dca_orders", "grid_pending_orders")
+            for order in position.get(family, [])
+            if order.get("order_id")
+            and order.get("status") in {"NEW", "PENDING", "PARTIALLY_FILLED"}
+        }
+        executor = self._executor_for_market_type("futures_usdtm", mode="live")
+        try:
+            exposures, resting = await executor.contain_quarantine(entry_refs)
+            protection = {
+                symbol: any(
+                    order_symbol == symbol
+                    and kind == "STOP_MARKET"
+                    and side == ("SELL" if amount > 0 else "BUY")
+                    and (close or (reduce and quantity - filled >= abs(amount)))
+                    for (order_symbol, _, _), (
+                        side,
+                        reduce,
+                        close,
+                        kind,
+                        quantity,
+                        _,
+                        _,
+                        filled,
+                    ) in resting.items()
+                )
+                for symbol, (amount, _) in exposures.items()
+            }
+            outstanding = [
+                ref for ref, order in resting.items() if not (order[1] or order[2])
+            ]
+            details = (exposures, outstanding, protection)
+        except Exception:
+            details = (
+                {
+                    position["symbol"]: position["remaining_quantity"]
+                    for position in positions.values()
+                },
+                sorted(entry_refs),
+                "protection currently unconfirmed",
+            )
+        if self._native_ladder_executor(executor):
+            owner, _ = self.trading_checkpoint
+            if not await owner.is_quarantined():
+                return  # A concurrent verified exit recovered this owner.
+        rendered = repr(details)
+        if rendered == getattr(self, "_last_quarantine_report", None):
+            return
+        self._last_quarantine_report = rendered
+        logger.critical(
+            "Managed trading quarantined for key %s. Positions, opening orders, protection: %s",
+            self.api_key_id,
+            rendered,
+        )
+        if self.telegram_notifier:
+            try:
+                await self.telegram_notifier.bot_error(
+                    f"Trading key {self.api_key_id} requires review: {rendered[:1600]}",
+                    chat_id=self.user_telegram_chat_id,
+                )
+            except Exception:
+                self._last_quarantine_report = None
+                logger.warning("Managed quarantine notification failed")
+
     async def _reconcile_positions_with_exchange(self):
         """
         Synchronizes the internal state of positions with the actual state on the exchange.
         Optimized using fine-grained locks and snapshotting to avoid blocking the event loop.
         """
+        managed = getattr(self, "trading_checkpoint", None)
+        if managed:
+            owner, evidence = managed
+            executor = self._executor_for_market_type("futures_usdtm", mode="live")
+            if self._native_trading_read_paused(executor):
+                self._maybe_retry_native_read_pause()
+                return
+            for attempt in range(2):
+                snapshot = await self._capture_runtime_state()
+                positions = {
+                    key: value
+                    for key, value in snapshot["active_positions"].items()
+                    if value.get("mode") == "live"
+                }
+                snapshot["active_positions"] = positions
+                if await owner.is_quarantined():
+                    if not positions and await self._restore_flat_native_tp_if_proven():
+                        return
+                    executor = self._executor_for_market_type(
+                        "futures_usdtm", mode="live"
+                    )
+                    if self._native_ladder_executor(executor):
+                        for item in positions.values():
+                            await self._reconcile_native_position_exit(
+                                executor, item["symbol"], item["market_type"]
+                            )
+                    await self._contain_managed_quarantine(positions)
+                    return
+                if (
+                    getattr(self, "_native_entry_recovery", None)
+                    or getattr(self, "_native_exit_prechecks", None)
+                    or getattr(self, "_native_tp_cleanups", None)
+                    or getattr(self, "_native_exit_reconciles", None)
+                ):
+                    return  # A bounded native reconciliation still owns this read.
+                checked_at = time.time()
+                if any(
+                    item["status"] != "OPEN"
+                    or item.get("sl_placement_initiated")
+                    or item.get("sl_replacement_in_progress")
+                    or item.get("dca_grid_init_in_progress")
+                    or (
+                        not item.get("current_sl_order_id")
+                        and item.get("current_sl_price")
+                        and item.get("time_status_open") is not None
+                        and (
+                            0
+                            <= checked_at - item["time_status_open"]
+                            < self.sl_placement_grace_period
+                        )
+                    )
+                    for item in positions.values()
+                ):
+                    # A fill and its first stop can arrive in separate callbacks.
+                    # Keep the existing placement deadline and strict recovery checks.
+                    return
+                try:
+                    await evidence.verify_checkpoint(snapshot)
+                    return
+                except Exception as exc:
+                    if self._pause_native_read_failure(executor, exc):
+                        return
+                    if attempt == 0 and positions:
+                        executor = self._executor_for_market_type(
+                            "futures_usdtm", mode="live"
+                        )
+                        if self._native_ladder_executor(executor):
+                            deferred = False
+                            for position in positions.values():
+                                recovered = await self._recover_native_entries(
+                                    executor,
+                                    position["symbol"],
+                                    position["market_type"],
+                                    attempts=3,
+                                )
+                                deferred = deferred or recovered is None
+                            if (
+                                deferred
+                                or getattr(self, "_native_entry_recovery", None)
+                                or self._native_trading_read_paused(executor)
+                            ):
+                                return
+                        await self._streamless_poll_once(reconcile_exits=True)
+                        if self._native_trading_read_paused(executor):
+                            return
+            executor = self._executor_for_market_type("futures_usdtm", mode="live")
+            if self._native_ladder_executor(executor) and positions:
+                if any(
+                    [
+                        await self._try_native_exit_before_quarantine(
+                            executor,
+                            item["symbol"],
+                            item["market_type"],
+                        )
+                        for item in positions.values()
+                    ]
+                ):
+                    try:
+                        latest = await self._capture_runtime_state()
+                        latest["active_positions"] = {
+                            key: item
+                            for key, item in latest["active_positions"].items()
+                            if item.get("mode") == "live"
+                        }
+                        await evidence.verify_checkpoint(latest)
+                    except Exception as exc:
+                        if self._pause_native_read_failure(executor, exc):
+                            return
+                        if getattr(self, "_native_exit_prechecks", None) or getattr(
+                            self, "_native_tp_cleanups", None
+                        ):
+                            return
+                    else:
+                        return
+            if self._native_trading_read_paused(executor):
+                return
+            await owner.quarantine()
+            if self._native_ladder_executor(executor):
+                for item in positions.values():
+                    await self._reconcile_native_position_exit(
+                        executor, item["symbol"], item["market_type"]
+                    )
+            await self._contain_managed_quarantine(positions)
+            # The ordinary path can adopt or repair positions using heuristics.
+            return
+
         log_prefix = f"[ReconcilePositions:{self.api_key_name}]"
         logger.info(f"{log_prefix} Starting reconciliation with exchange...")
 
@@ -4664,53 +6343,66 @@ class TradingController:
                 f"{log_prefix} Error during reconciliation: {e}", exc_info=True
             )
 
-    async def _save_runtime_state(self):
-        """
-        Saves the full state of the controller (positions, managed symbols, etc.) to Redis
-        using JSON for portability and security.
-        """
-        if not self.redis_client:
-            return
+    async def _capture_runtime_state(self):
+        async with self._positions_dict_lock:
+            serialized_positions = {
+                key: position.to_dict()
+                for key, position in self._active_positions.items()
+                if getattr(position, "status", None) != "RESERVING"
+            }
+        async with self.instances_lock:
+            running_strategies_payloads = [
+                payload for _, payload in self.running_strategy_instances.values()
+            ]
+            owner, _ = getattr(self, "trading_checkpoint", (None, None))
+            strategy_runtime = (
+                {
+                    str(config_id): instance.runtime_checkpoint()
+                    for config_id, (
+                        instance,
+                        _,
+                    ) in self.running_strategy_instances.items()
+                }
+                if owner
+                else None
+            )
+        snapshot = {
+            "active_positions": serialized_positions,
+            "running_strategies": running_strategies_payloads,
+            "monitored_symbols": list(self._monitored_symbols),
+            "closing_managed_symbols": list(self._closing_managed_symbols),
+            "last_known_symbols": list(self._last_known_symbols_from_consumer),
+            "currently_managed_symbols": list(self.currently_managed_symbols),
+            "symbol_selection_config": self.symbol_selection_config.model_dump()
+            if self.symbol_selection_config
+            else None,
+            "timestamp": time.time(),
+            "serialization_format": "json",
+        }
+        if strategy_runtime is not None:
+            snapshot["strategy_runtime"] = strategy_runtime
+        return snapshot
 
+    async def _save_runtime_state(self):
+        """Persist runtime state for recovery and refresh the Redis view."""
+        owner, _ = getattr(self, "trading_checkpoint", (None, None))
+        if getattr(self, "_restoring_trading_checkpoint", False):
+            return
+        if not self.redis_client and not owner:
+            return
         log_prefix = "[SaveRuntimeState]"
         try:
-            # Collect data that is critically important for recovery
-            # JSON-compatible serialization under dictionary lock to prevent iteration errors
-            async with self._positions_dict_lock:
-                serialized_positions = {
-                    k: v.to_dict()
-                    for k, v in self._active_positions.items()
-                    if getattr(v, "status", None) != "RESERVING"
-                }
-
-            async with self.instances_lock:
-                running_strategies_payloads = [
-                    payload
-                    for _key, (
-                        _inst,
-                        payload,
-                    ) in self.running_strategy_instances.items()
-                ]
-
-            state_snapshot = {
-                "active_positions": serialized_positions,
-                "running_strategies": running_strategies_payloads,
-                "monitored_symbols": list(self._monitored_symbols),
-                "closing_managed_symbols": list(self._closing_managed_symbols),
-                "last_known_symbols": list(self._last_known_symbols_from_consumer),
-                "currently_managed_symbols": list(self.currently_managed_symbols),
-                "symbol_selection_config": self.symbol_selection_config.model_dump()
-                if self.symbol_selection_config
-                else None,
-                "timestamp": time.time(),
-                "serialization_format": "json",
-            }
-
+            captured_at = datetime.now(timezone.utc)
+            state_snapshot = await self._capture_runtime_state()
+            if owner and not self._native_trading_read_paused():
+                await owner.save_checkpoint(state_snapshot, captured_at)
+            if not self.redis_client:
+                return
             await self.redis_client.set(
                 self.redis_key_runtime_state, json.dumps(state_snapshot)
             )
             logger.debug(
-                f"{log_prefix} Successfully saved runtime state for user {self.user_id}. Positions: {len(serialized_positions)}"
+                f"{log_prefix} Successfully saved runtime state for user {self.user_id}."
             )
 
         except Exception as e:
@@ -4767,19 +6459,23 @@ class TradingController:
 
         return cleared
 
-    async def _load_runtime_state(self):
+    async def _load_runtime_state(self, snapshot=None, *, verified=False):
         """
         Loads the saved controller state from Redis at startup.
         Restores active positions and symbol lists.
         """
-        if not self.redis_client:
+        if not verified and not self.redis_client:
             return
 
         log_prefix = "[LoadRuntimeState]"
         try:
-            raw_data = await self.redis_client.get(self.redis_key_runtime_state)
+            raw_data = (
+                (json.dumps(snapshot) if verified and snapshot is not None else None)
+                if verified
+                else await self.redis_client.get(self.redis_key_runtime_state)
+            )
             is_from_legacy_key = False
-            if not raw_data and self.api_key_id is not None:
+            if not verified and not raw_data and self.api_key_id is not None:
                 legacy_key = f"depthsight:controller:runtime_state:{self.user_id}"
                 raw_data = await self.redis_client.get(legacy_key)
                 if raw_data:
@@ -4797,6 +6493,8 @@ class TradingController:
                 state_snapshot = json.loads(raw_data)
                 logger.debug(f"{log_prefix} State loaded using JSON format.")
             except (json.JSONDecodeError, TypeError) as json_err:
+                if verified:
+                    raise
                 logger.warning(
                     f"{log_prefix} SECURITY WARNING: State is not in valid JSON format. "
                     f"Skipping loading of unverified checkpoint to prevent pickle vulnerability: {json_err}"
@@ -4807,6 +6505,8 @@ class TradingController:
                 not isinstance(state_snapshot, dict)
                 or state_snapshot.get("serialization_format") != "json"
             ):
+                if verified:
+                    raise ValueError("Invalid verified trading checkpoint format")
                 logger.warning(
                     f"{log_prefix} SECURITY WARNING: serialization_format is not 'json'. "
                     f"Skipping loading to prevent potential pickle vulnerability."
@@ -4845,6 +6545,13 @@ class TradingController:
                 for k, v in restored_positions_raw.items():
                     try:
                         pos = LivePosition.from_dict(v)
+                        if verified and (
+                            pos.api_key_id != self.api_key_id
+                            or pos.user_id != self.user_id
+                        ):
+                            raise ValueError(
+                                "Checkpoint position belongs to another account"
+                            )
 
                         # Never restore a RESERVING placeholder
                         if getattr(pos, "status", None) == "RESERVING":
@@ -4860,6 +6567,8 @@ class TradingController:
 
                         restored_positions_objects[k] = pos
                     except Exception as e:
+                        if verified:
+                            raise
                         logger.error(
                             f"{log_prefix} Error deserializing position {k}: {e}"
                         )
@@ -4881,7 +6590,12 @@ class TradingController:
                 # same as the network-error path below.
                 try:
                     live_executor = self.executors.get("live")
-                    if live_executor:
+                    if verified:
+                        validated_positions = {
+                            self._position_key_for_position(pos): pos
+                            for pos in restored_positions_objects.values()
+                        }
+                    elif live_executor:
                         exchange_positions = await live_executor.get_open_positions()
                         if exchange_positions is None:
                             logger.warning(
@@ -4975,11 +6689,23 @@ class TradingController:
 
             # Restore running strategies from saved snapshot
             saved_strategies = state_snapshot.get("running_strategies", [])
+            strategy_runtime = (
+                state_snapshot.get("strategy_runtime", {}) if verified else {}
+            )
+            if not isinstance(strategy_runtime, dict):
+                raise ValueError("Invalid strategy runtime checkpoint")
             if saved_strategies:
                 logger.info(
                     f"{log_prefix} Found {len(saved_strategies)} running strategies in saved state. Restoring..."
                 )
                 for strat_payload in saved_strategies:
+                    if verified and (
+                        strat_payload.get("user_id") != self.user_id
+                        or strat_payload.get("api_key_id") != self.api_key_id
+                    ):
+                        raise ValueError(
+                            "Checkpoint strategy belongs to another account"
+                        )
                     if self.api_key_id is not None:
                         strat_api_key_id = strat_payload.get("api_key_id")
                         if is_from_legacy_key:
@@ -5001,14 +6727,33 @@ class TradingController:
                                 )
                                 continue
                     try:
-                        await self._handle_start_strategy_command(strat_payload)
+                        strategy_id = str(strat_payload.get("id"))
+                        if strategy_id in strategy_runtime:
+                            checkpoint = strategy_runtime[strategy_id]
+                            if not isinstance(checkpoint, dict):
+                                raise ValueError("Invalid strategy runtime checkpoint")
+                            started = await self._handle_start_strategy_command(
+                                strat_payload, runtime_checkpoint=checkpoint
+                            )
+                        else:
+                            started = await self._handle_start_strategy_command(
+                                strat_payload
+                            )
+                        if verified and started is not True:
+                            raise ValueError(
+                                "Checkpoint strategy could not be restored"
+                            )
                     except Exception as strat_err:
+                        if verified:
+                            raise
                         logger.error(
                             f"{log_prefix} Failed to restore strategy from payload: {strat_err}",
                             exc_info=True,
                         )
 
         except Exception as e:
+            if verified:
+                raise
             logger.error(
                 f"{log_prefix} Failed to load runtime state: {e}", exc_info=True
             )
@@ -5237,6 +6982,10 @@ class TradingController:
         controller_exchange = (
             str(getattr(live_executor, "exchange_id", "") or "").lower() or None
         )
+        if controller_exchange in {"risex", "decibel"} and getattr(
+            live_executor, "sandbox", False
+        ):
+            controller_exchange = f"{controller_exchange}_testnet"
 
         position_pnl_cache: Dict[str, float] = {}
         positions_to_publish = []
@@ -5454,6 +7203,9 @@ class TradingController:
 
         portfolio_status_data = {
             "user_id": self.user_id,
+            "native_unverified_exit_count": sum(
+                pos.status == "NATIVE_EXIT_UNVERIFIED" for pos in active_positions_copy
+            ),
             "total_wallet_balance": round(wallet_balance, 2),
             "total_unrealized_pnl": round(total_unrealized_pnl, 2),
             "total_equity": round(equity, 2),
@@ -5572,7 +7324,11 @@ class TradingController:
                     ),
                 )
 
-                await pipe.execute()
+                owner, _ = getattr(self, "trading_checkpoint", (None, None))
+                if owner and self._native_ladder_executor(live_executor):
+                    await owner.publish_native_view(pipe.execute)
+                else:
+                    await pipe.execute()
 
             # logger.debug(f"Published state (Pos, Strat, Port) to Redis for user {self.user_id}.")
         except Exception as e:
@@ -5732,6 +7488,11 @@ class TradingController:
     async def _run_market_info_updater(self):
         """Periodically updates the market information cache."""
         update_interval = self._market_info_update_interval
+        if config.CCXT_SHARED_PUBLIC_MARKETS:
+            # Spread controller adoption of new snapshots too, including
+            # venues with legacy sandbox-specific private market loaders.
+            spread = ((self.api_key_id or 0) * 37) % 101
+            update_interval = config.CCXT_PUBLIC_MARKET_TTL_SECONDS * (1 + spread / 400)
         logger.info(f"Market info updater task started (Interval: {update_interval}s).")
         while self._running:
             try:
@@ -5965,6 +7726,7 @@ class TradingController:
             token = user_id_context.set(self.user_id)
             try:
                 now = time.monotonic()
+                self._maybe_retry_native_read_pause(now)
                 # On every tick of the periodic task, check pending orders in paper mode.
                 # Serialized per controller (skip if the previous check still runs).
                 if self.executors.get("paper"):
@@ -6020,7 +7782,8 @@ class TradingController:
                 # 7. Hedge spread exits (own step: throttled inside)
                 if now - last_hedge_spread_time >= hedge_spread_interval:
                     try:
-                        await self._check_hedge_spread_exits()
+                        if not self._native_trading_read_paused():
+                            await self._check_hedge_spread_exits()
                     except Exception as e_spread:
                         logger.debug(
                             f"Hedge spread check failed (non-fatal): {e_spread}"
@@ -6030,7 +7793,10 @@ class TradingController:
                 # 8. Hedge SYNC entry watchdog (own step: throttled inside)
                 if now - last_hedge_sync_time >= hedge_sync_interval:
                     try:
-                        await self._check_hedge_entry_sync()
+                        if not self._native_trading_read_paused():
+                            if getattr(self, "trading_checkpoint", None):
+                                await self._replay_managed_hedge_closes()
+                            await self._check_hedge_entry_sync()
                     except Exception as e_sync:
                         logger.debug(
                             f"Hedge entry-sync watchdog failed (non-fatal): {e_sync}"
@@ -6453,9 +8219,10 @@ class TradingController:
         self._last_known_symbols_from_consumer.clear()
         await self._update_monitored_symbols()
 
-    async def _handle_event(self, event):
+    async def _handle_event(self, event, *, await_native_tp=False):
         """Processes a single event from the queue."""
         event_type = event.get("type")
+        native_stop_task = native_tp_update = None
         symbol = event.get("symbol")
         if not symbol:
             return
@@ -6508,7 +8275,9 @@ class TradingController:
                         logger.debug(
                             f"[PositionMgmt:{symbol}] Skipping {position_market_type} position on {event_market_type} event."
                         )
-                    else:
+                    elif not (
+                        position.mode == "live" and self._native_trading_read_paused()
+                    ):
                         position_to_manage = LivePosition(**vars(position))
             # NOTE: the running-instance lookup below is intentionally OUTSIDE
             # the symbol lock. It waits on the global instances_lock, and holding
@@ -6685,6 +8454,11 @@ class TradingController:
                             f"be_reason={getattr(updated_pos_obj, 'be_trigger_reason', 'N/A')}"
                         )
 
+                        if (
+                            position_to_manage.mode == "live"
+                            and self._native_trading_read_paused()
+                        ):
+                            return  # An outage began during strategy evaluation.
                         # A. Processing EXIT signal
                         if exit_details:
                             logger.info(
@@ -6816,26 +8590,57 @@ class TradingController:
                             )
                             if current_pos and current_pos.status == "OPEN":
                                 # Comparing our real stop with what the strategy returned
-                                # Force SL replacement on SCALE_IN_RECALC to update quantity,
-                                # or if the strategy explicitly moved the SL.
-                                if (
+                                if await_native_tp and (
+                                    current_pos.entry_client_order_id
+                                    != position_to_manage.entry_client_order_id
+                                ):
+                                    return False
+                                # Native Testnet has independently resized
+                                # the stop before this event. Request a second
+                                # mutation only if the strategy moves its price.
+                                needs_sl_update = (
                                     current_pos.current_sl_price
                                     != updated_pos_obj.current_sl_price
-                                ) or event_type == "SCALE_IN_RECALC":
+                                    or (
+                                        event_type == "SCALE_IN_RECALC"
+                                        and not await_native_tp
+                                    )
+                                )
+                                native_sl_pending = (
+                                    needs_sl_update
+                                    and current_pos.mode == "live"
+                                    and bool(getattr(self, "trading_checkpoint", None))
+                                    and self._native_ladder_executor(
+                                        self._executor_for_market_type(
+                                            self._market_type_for_position(current_pos),
+                                            mode="live",
+                                        )
+                                    )
+                                )
+                                if needs_sl_update:
                                     logger.info(
                                         f"{log_prefix_pm} SL update needed (Price change or SCALE_IN_RECALC volume update). SL: {current_pos.current_sl_price} -> {updated_pos_obj.current_sl_price}"
                                     )
 
-                                    self.loop.create_task(
+                                    stop_task = self.loop.create_task(
                                         self._replace_stop_loss(
                                             symbol,
                                             updated_pos_obj.current_sl_price,
                                             market_type=self._market_type_for_position(
                                                 current_pos
                                             ),
+                                            **(
+                                                {
+                                                    "native_be": updated_pos_obj.is_stop_at_be
+                                                }
+                                                if native_sl_pending
+                                                else {}
+                                            ),
                                         ),
                                         name=f"StrategyMgmtMoveSL_{symbol}",
                                     )
+                                    if await_native_tp:
+                                        native_stop_task = stop_task
 
                                 # Moved OUTSIDE the SL price comparison block
                                 # BE notification should be sent on any change of the is_stop_at_be flag,
@@ -6849,7 +8654,8 @@ class TradingController:
                                 )
 
                                 if (
-                                    not current_pos.is_stop_at_be
+                                    not native_sl_pending
+                                    and not current_pos.is_stop_at_be
                                     and updated_pos_obj.is_stop_at_be
                                 ):
                                     if self.telegram_notifier:
@@ -6898,9 +8704,10 @@ class TradingController:
                                         )
 
                                 # Synchronize the break-even flag (important to do this AFTER checking the notification)
-                                current_pos.is_stop_at_be = (
-                                    updated_pos_obj.is_stop_at_be
-                                )
+                                if not native_sl_pending:
+                                    current_pos.is_stop_at_be = (
+                                        updated_pos_obj.is_stop_at_be
+                                    )
 
                                 # D. Processing TAKE-PROFIT CHANGE
                                 # If the strategy changed the main TP OR we have no active TP orders (e.g., after averaging)
@@ -6915,19 +8722,23 @@ class TradingController:
                                     logger.info(
                                         f"{log_prefix_pm} Strategy signaled TP update or missing TP. Target: {updated_pos_obj.initial_take_profit}"
                                     )
-                                    self.loop.create_task(
-                                        self._replace_take_profit(
-                                            symbol,
-                                            updated_pos_obj.initial_take_profit,
-                                            market_type=self._market_type_for_position(
-                                                current_pos
-                                            ),
-                                            partial_targets=getattr(
-                                                updated_pos_obj, "partial_targets", None
-                                            ),
-                                        ),
-                                        name=f"StrategyMgmtUpdateTP_{symbol}",
+                                    target = updated_pos_obj.initial_take_profit
+                                    market = self._market_type_for_position(current_pos)
+                                    partial = getattr(
+                                        updated_pos_obj, "partial_targets", None
                                     )
+                                    if await_native_tp:
+                                        native_tp_update = target, market, partial
+                                    else:
+                                        self.loop.create_task(
+                                            self._replace_take_profit(
+                                                symbol,
+                                                target,
+                                                market_type=market,
+                                                partial_targets=partial,
+                                            ),
+                                            name=f"StrategyMgmtUpdateTP_{symbol}",
+                                        )
                     else:
                         logger.warning(
                             f"{log_prefix_pm} Could not gather market_data for {symbol}. Skipping position management."
@@ -6936,6 +8747,22 @@ class TradingController:
                     logger.warning(
                         f"{log_prefix_pm} Could not get pair_info for {symbol}. Skipping position management."
                     )
+
+        if await_native_tp:
+            # Leave the native DCA transition in flight through actual order
+            # acknowledgement, not just scheduling. Normal auditing resumes
+            # after protection and the new TP are observable.
+            if native_stop_task is not None and not await native_stop_task:
+                return False
+            if native_tp_update is not None:
+                target, market, partial = native_tp_update
+                return await self._replace_take_profit(
+                    symbol,
+                    target,
+                    market_type=market,
+                    partial_targets=partial,
+                )
+            return False
 
         # 1.5 Lazy Phantom Trade Update (for BE analysis)
         # Only called when there's new kline data for this symbol
@@ -6986,6 +8813,8 @@ class TradingController:
         filled_qty: float,
         client_order_id: str,
         market_type: Optional[str] = None,
+        *,
+        managed_fill=None,
     ):
         """
         Processes the execution of an averaging order (DCA/Scale-In).
@@ -6997,6 +8826,34 @@ class TradingController:
             position = self._active_position_get(symbol, market_type)
             if not position or position.status != "OPEN":
                 return
+            final_fill = True
+            if managed_fill is not None:
+                from bot_module.trading_ownership import (
+                    TradingWriteBlocked,
+                    cumulative_fill_delta,
+                )
+
+                ref, final_fill = managed_fill
+                try:
+                    update = cumulative_fill_delta(
+                        position.managed_scale_in_fills.get(ref),
+                        filled_qty,
+                        fill_price,
+                        final_fill,
+                    )
+                except TradingWriteBlocked:
+                    owner, _ = self.trading_canary
+                    await owner.quarantine()
+                    logger.error(
+                        "Managed account %s needs fill reconciliation for %s",
+                        self.api_key_id,
+                        symbol,
+                    )
+                    return
+                if update is None:
+                    return
+                filled_qty, fill_price, evidence = update
+                position.managed_scale_in_fills[ref] = evidence
 
             old_qty = position.remaining_quantity
             old_entry = position.entry_price
@@ -7016,24 +8873,26 @@ class TradingController:
                 filled_qty  # Increasing the base for % PnL calculation
             )
             position.remaining_quantity = new_total_qty
-            self._append_execution_event(
-                position,
-                event_type="ENTRY",
-                execution_type="SCALE_IN",
-                price=fill_price,
-                quantity=filled_qty,
-                client_order_id=client_order_id,
-            )
+            if managed_fill is None or filled_qty:
+                self._append_execution_event(
+                    position,
+                    event_type="ENTRY",
+                    execution_type="SCALE_IN",
+                    price=fill_price,
+                    quantity=filled_qty,
+                    client_order_id=client_order_id,
+                )
+                # Keep the original classification for each applied fill.
+                if position.direction == SignalDirection.LONG:
+                    position._is_averaging_down = fill_price < old_entry
+                else:
+                    position._is_averaging_down = fill_price > old_entry
+            if not final_fill:
+                return
 
             # Incrementing the DCA counter (if applicable)
             if position.dca_active_sos is not None:
                 position.dca_active_sos += 1
-
-            # Determine if this was an averaging down (DCA) or averaging up (Pyramiding) fill
-            if position.direction == SignalDirection.LONG:
-                position._is_averaging_down = fill_price < old_entry
-            else:
-                position._is_averaging_down = fill_price > old_entry
 
             # Reset the trigger flag so the strategy can trigger again on the next bar
             position.scale_in_triggered = None
@@ -7086,19 +8945,37 @@ class TradingController:
             if not position or position.status != "OPEN":
                 return
 
+            managed = (
+                getattr(self, "trading_checkpoint", None) and position.mode == "live"
+            )
+            if position.mode == "live" and self._native_trading_read_paused():
+                return False
             # 1. Canceling existing TP
             tp_order_ids = []
             if position.partial_tp_orders:
                 for ptp in position.partial_tp_orders:
-                    if ptp.order_id and ptp.status != "FILLED":
+                    if ptp.order_id and (
+                        ptp.status == "PENDING" if managed else ptp.status != "FILLED"
+                    ):
                         tp_order_ids.append((ptp.order_id, ptp.client_order_id))
 
             executor = self._executor_for_market_type(
                 self._market_type_for_position(position), mode=position.mode
             )
 
+            native_testnet = managed and self._native_testnet_executor(executor)
+            if managed and tp_order_ids:
+                if not await self._cancel_managed_take_profits(position, tp_order_ids):
+                    return False if native_testnet else None
+                tp_order_ids.clear()
+
             # Fallback: if no tracked TP orders in position object, check exchange for orphan/reduce-only TP orders
-            if not tp_order_ids and executor and hasattr(executor, "get_open_orders"):
+            if (
+                not managed
+                and not tp_order_ids
+                and executor
+                and hasattr(executor, "get_open_orders")
+            ):
                 try:
                     open_orders = await executor.get_open_orders(symbol)
                     if open_orders:
@@ -7156,16 +9033,37 @@ class TradingController:
         logger.info(
             f"{log_prefix} Triggering immediate position management cycle after scale-in."
         )
+        recalc = {
+            "type": "SCALE_IN_RECALC",
+            "symbol": symbol,
+            "market_type": self._market_type_for_position(position),
+        }
+        if native_testnet:
+            return await self._handle_event(recalc, await_native_tp=True)
         self.loop.create_task(
-            self._handle_event(
-                {
-                    "type": "SCALE_IN_RECALC",
-                    "symbol": symbol,
-                    "market_type": self._market_type_for_position(position),
-                }
-            ),
+            self._handle_event(recalc),
             name=f"ImmediateRecalcAfterScaleIn_{symbol}",
         )
+
+    async def _initialize_native_dca_after_stop(
+        self, position, params, pair_info, stop_task
+    ):
+        market_type = self._market_type_for_position(position)
+        initialized = False
+        try:
+            if stop_task is not None and await asyncio.shield(stop_task):
+                await self._execute_dca_grid(position, params, pair_info)
+                initialized = True
+        finally:
+            if not initialized:
+                async with self._get_lock_for_position(position.symbol, market_type):
+                    current = self._active_position_get(position.symbol, market_type)
+                    if (
+                        current
+                        and current.entry_client_order_id
+                        == position.entry_client_order_id
+                    ):
+                        current.dca_grid_init_in_progress = False
 
     async def _execute_dca_grid(
         self, position: "LivePosition", dca_params: dict, pair_info: dict
@@ -7418,6 +9316,11 @@ class TradingController:
                 )
                 continue
 
+            client_id = (
+                executor.ladder_order_id(position.entry_client_order_id, "dca", i)
+                if getattr(executor, "durable_order_ids", False) is True
+                else f"x-scalein-{uuid.uuid4().hex[:14]}"
+            )
             order_params = {
                 "symbol": position.symbol,
                 "side": binance_side,
@@ -7425,28 +9328,42 @@ class TradingController:
                 "order_type": "LIMIT",
                 "price": f"{rounded_price:.8f}",
                 "timeInForce": "GTC",
-                "newClientOrderId": f"x-scalein-{uuid.uuid4().hex[:14]}",
+                "newClientOrderId": client_id,
                 "entry_client_order_id": position.entry_client_order_id,
                 "strategy_config_id": position.config_id,
             }
 
-            resp = await executor.place_order(**order_params)
+            if not await self._check_native_scale_in_stop(
+                executor, position, new_quantity, rounded_price
+            ):
+                break
+            resp, blocked = await self._place_ladder_entry(executor, order_params)
+            if blocked:
+                break
             if resp and not resp.get("error"):
                 order_id = resp.get("orderId")
+                new_quantity, rounded_price = _acknowledged_ladder_terms(
+                    executor, resp, new_quantity, rounded_price
+                )
                 logger.info(
                     f"{log_prefix} Placed SO #{i + 1} at {rounded_price:.8f} (Qty: {new_quantity})"
                 )
                 dca_order_ids.append(order_id)
-                dca_order_infos.append(
-                    DcaOrderInfo(
-                        target_price=rounded_price,
-                        quantity=new_quantity,
-                        order_id=order_id,
-                        client_order_id=resp.get("clientOrderId")
-                        or order_params["newClientOrderId"],
-                        status="NEW",
-                    )
+                info = DcaOrderInfo(
+                    target_price=rounded_price,
+                    quantity=new_quantity,
+                    order_id=order_id,
+                    client_order_id=resp.get("clientOrderId")
+                    or order_params["newClientOrderId"],
+                    status="NEW",
                 )
+                if self._native_ladder_executor(executor):
+                    if not await self._record_native_ladder_ack(
+                        executor, position, "dca", info
+                    ):
+                        break
+                else:
+                    dca_order_infos.append(info)
             else:
                 logger.error(f"{log_prefix} Failed to place SO #{i + 1}: {resp}")
 
@@ -7456,12 +9373,18 @@ class TradingController:
         async with symbol_lock_final:
             pos = self._active_position_get(position.symbol, position_market_type)
             if pos:
-                if not hasattr(pos, "dca_order_ids"):
-                    pos.dca_order_ids = []
-                pos.dca_order_ids.extend(dca_order_ids)
-                if not hasattr(pos, "dca_orders"):
-                    pos.dca_orders = []
-                pos.dca_orders.extend(dca_order_infos)
+                if (
+                    self._native_ladder_executor(executor)
+                    and pos.entry_client_order_id != position.entry_client_order_id
+                ):
+                    return
+                if not self._native_ladder_executor(executor):
+                    if not hasattr(pos, "dca_order_ids"):
+                        pos.dca_order_ids = []
+                    pos.dca_order_ids.extend(dca_order_ids)
+                    if not hasattr(pos, "dca_orders"):
+                        pos.dca_orders = []
+                    pos.dca_orders.extend(dca_order_infos)
                 pos.dca_grid_init_in_progress = False
                 pos.dca_grid_init_triggered = None
                 logger.info(
@@ -7531,12 +9454,19 @@ class TradingController:
         binance_side = "BUY" if position.direction == SignalDirection.LONG else "SELL"
 
         grid_orders = []
-        for price in prices:
+        managed_grid_orders = []
+        durable_grid = getattr(executor, "durable_order_ids", False) is True
+        for level, price in enumerate(prices):
             rounded_price = self._round_price(price, tick_size)
             rounded_qty = self.rm._adjust_and_round_quantity(
                 qty_per_level, position.symbol, price, lot_params, min_notional
             )
 
+            client_id = (
+                executor.ladder_order_id(position.entry_client_order_id, "grid", level)
+                if durable_grid
+                else f"x-grid-{uuid.uuid4().hex[:14]}"
+            )
             order_params = {
                 "symbol": position.symbol,
                 "side": binance_side,
@@ -7544,12 +9474,36 @@ class TradingController:
                 "order_type": "LIMIT",
                 "price": rounded_price,
                 "timeInForce": "GTC",
-                "newClientOrderId": f"x-grid-{uuid.uuid4().hex[:14]}",
+                "newClientOrderId": client_id,
             }
 
-            resp = await executor.place_order(**order_params)
+            if not await self._check_native_scale_in_stop(
+                executor, position, rounded_qty or 0, rounded_price
+            ):
+                break
+            resp, blocked = await self._place_ladder_entry(executor, order_params)
+            if blocked:
+                break
             if resp and not resp.get("error"):
-                grid_orders.append(resp.get("orderId"))
+                order_id = resp.get("orderId")
+                grid_orders.append(order_id)
+                if durable_grid:
+                    rounded_qty, rounded_price = _acknowledged_ladder_terms(
+                        executor, resp, rounded_qty, rounded_price
+                    )
+                    info = {
+                        "order_id": str(order_id),
+                        "target_price": rounded_price,
+                        "quantity": rounded_qty,
+                        "status": "NEW",
+                    }
+                    if self._native_ladder_executor(executor):
+                        if not await self._record_native_ladder_ack(
+                            executor, position, "grid", info
+                        ):
+                            break
+                    else:
+                        managed_grid_orders.append(info)
 
         symbol_lock_grid = self._get_lock_for_position(
             position.symbol, position_market_type
@@ -7557,7 +9511,16 @@ class TradingController:
         async with symbol_lock_grid:
             pos = self._active_position_get(position.symbol, position_market_type)
             if pos:
-                pos.grid_order_ids = grid_orders
+                native = self._native_ladder_executor(executor)
+                if (
+                    native
+                    and pos.entry_client_order_id != position.entry_client_order_id
+                ):
+                    return
+                if not native:
+                    pos.grid_order_ids = grid_orders
+                    if durable_grid:
+                        pos.grid_pending_orders = managed_grid_orders
                 logger.info(
                     f"{log_prefix} Successfully placed {len(grid_orders)} grid orders."
                 )
@@ -7569,6 +9532,8 @@ class TradingController:
         Executes the scaling decision made by the strategy.
         """
         log_prefix = f"[ExecuteScaleIn:{position.symbol}]"
+        if position.mode == "live" and self._native_trading_read_paused():
+            return
 
         position_market_type = self._market_type_for_position(position)
         executor = self._executor_for_market_type(
@@ -7615,14 +9580,41 @@ class TradingController:
             "strategy_config_id": position.config_id,
             "signal_details": position.signal_details,
         }
+        if getattr(executor, "durable_order_ids", False) is True:
+            from bot_module.trading_ownership import scale_in_order_id
 
+            scale_in_order_params["newClientOrderId"] = scale_in_order_id(
+                position.entry_client_order_id, pair_info
+            )
+
+        if not await self._check_native_scale_in_stop(
+            executor, position, new_quantity, current_price
+        ):
+            return
         scale_in_order_response = await executor.place_order(**scale_in_order_params)
 
         if scale_in_order_response and not scale_in_order_response.get("error"):
             logger.info(
                 f"{log_prefix} Scale-in order placed: {scale_in_order_response}"
             )
-            # Position will update automatically via _handle_order_update
+            if self._native_ladder_executor(executor):
+                ref = str(scale_in_order_response.get("orderId") or "")
+                if not ref:
+                    return  # Ownership journal reconciles unacknowledged writes.
+                key = self._position_key(position.symbol, position_market_type)
+                pending = self.__dict__.setdefault("_native_pending_scale_ins", {})
+                pending.setdefault(key, {})[ref] = {
+                    "order_id": ref,
+                    "kind": "IOC",
+                    "status": "PENDING",
+                    "entry_ref": position.entry_client_order_id,
+                    "client_order_id": scale_in_order_params["newClientOrderId"],
+                    "quantity": scale_in_order_response.get("origQty", new_quantity),
+                }
+                await self._recover_native_entries(
+                    executor, position.symbol, position_market_type
+                )
+            # Unmanaged positions update via _handle_order_update.
         else:
             logger.error(
                 f"{log_prefix} Scale-in order failed: {scale_in_order_response}"
@@ -8028,7 +10020,27 @@ class TradingController:
         pair_info_base["timestamp_dt"] = datetime.fromtimestamp(
             event["timestamp_ms"] / 1000, tz=timezone.utc
         )
-        if event["type"] == "TICK":
+        native_executor = (
+            self._executor_for_market_type(event_market_type, mode="live")
+            if getattr(self, "trading_checkpoint", None)
+            else None
+        )
+        if self._native_ladder_executor(native_executor):
+            from bot_module.exchanges.native.position_lifecycle import (
+                native_signal_price,
+            )
+
+            source_price = native_signal_price(
+                event, native_executor.exchange_id, native_executor.sandbox
+            )
+            if source_price is None:
+                logger.warning(
+                    "No scoped native signal price for %s; skipping signal", symbol
+                )
+                return
+            pair_info_base["last_price"] = float(source_price)
+            pair_info_base["last_price_exchange"] = event["exchange_id"]
+        elif event["type"] == "TICK":
             pair_info_base["last_price"] = event["price"]
         pair_info_base["tick_size"] = (
             await self._get_market_info(
@@ -8271,6 +10283,23 @@ class TradingController:
             if elapsed_ms >= slow_ms:
                 logger.warning(f"{log_prefix} Slow signal pipeline: {elapsed_ms:.2f}ms")
 
+    @staticmethod
+    def _native_stop_audit_snapshot(position):
+        if position is None:
+            return None
+        return (
+            position.entry_client_order_id,
+            position.status,
+            position.direction,
+            position.remaining_quantity,
+            position.managed_native_entry_price or position.entry_price,
+            position.current_sl_order_id,
+            position.is_sl_algo_order,
+            position.current_sl_price,
+            position.sl_placement_initiated,
+            position.sl_replacement_in_progress,
+        )
+
     async def _check_and_close_positions_without_sl(self):
         """
         Checks all active positions in "OPEN" status.
@@ -8309,9 +10338,168 @@ class TradingController:
             entry_cid = pos_copy.entry_client_order_id or "UnknownCID"
             pos_log_prefix = f"[{log_prefix}:{symbol}:{entry_cid}]"
 
+            if pos_copy.mode == "live" and self._native_trading_read_paused():
+                genuinely_unacknowledged = (
+                    not pos_copy.current_sl_order_id
+                    and not self._position_is_intentional_no_sl_mode(pos_copy)
+                    and not pos_copy.sl_placement_initiated
+                    and pos_copy.time_status_open is not None
+                    and now - pos_copy.time_status_open > self.sl_placement_grace_period
+                )
+                if genuinely_unacknowledged:
+                    # A real open position has no acknowledged required stop.
+                    # This is not a read-only outage; retain the hard fence.
+                    await self.trading_checkpoint[0].quarantine()
+                else:
+                    self._maybe_retry_native_read_pause()
+                    continue
             sl_order_id_present = pos_copy.current_sl_order_id is not None
 
             if sl_order_id_present:
+                managed = getattr(self, "trading_checkpoint", None)
+                if managed and pos_copy.mode == "live":
+                    owner, _ = managed
+                    executor = self._executor_for_market_type(
+                        self._market_type_for_position(pos_copy), mode="live"
+                    )
+                    amount = Decimal(str(pos_copy.remaining_quantity))
+                    if pos_copy.direction == SignalDirection.SHORT:
+                        amount = -amount
+                    native = self._native_ladder_executor(executor)
+                    market_type = self._market_type_for_position(pos_copy)
+                    key = self._position_key(symbol, market_type)
+                    if native and key in getattr(self, "_native_entry_recovery", ()):
+                        continue
+                    try:
+                        await executor.signed_stop_price(
+                            symbol,
+                            pos_copy.current_sl_order_id,
+                            pos_copy.is_sl_algo_order,
+                            (
+                                amount,
+                                Decimal(
+                                    str(
+                                        pos_copy.managed_native_entry_price
+                                        or pos_copy.entry_price
+                                    )
+                                ),
+                            ),
+                        )
+                    except Exception as exc:
+                        if native:
+                            if await self._defer_native_read_failure(executor, exc):
+                                continue
+                            recovered = await self._recover_native_entries(
+                                executor, symbol, market_type, attempts=3
+                            )
+                            if recovered is None or recovered:
+                                continue
+                            if key in getattr(
+                                self, "_native_entry_recovery", ()
+                            ) or self._native_trading_read_paused(executor):
+                                continue
+                            if native:
+                                # The stop that failed the first check can have
+                                # been replaced concurrently after a DCA fill.
+                                # Re-read the current exact identity and exposure,
+                                # not the obsolete pre-averaging snapshot.
+                                lock = self._get_lock_for_position(symbol, market_type)
+                                async with lock:
+                                    current = self._active_position_get(
+                                        symbol, market_type
+                                    )
+                                    if (
+                                        not current
+                                        or current.status != "OPEN"
+                                        or current.entry_client_order_id
+                                        != pos_copy.entry_client_order_id
+                                        or current.sl_placement_initiated
+                                        or current.sl_replacement_in_progress
+                                    ):
+                                        continue
+                                    audited_position = current
+                                    pos_copy = copy.copy(current)
+                                    audited = self._native_stop_audit_snapshot(pos_copy)
+                                amount = Decimal(str(pos_copy.remaining_quantity))
+                                if pos_copy.direction == SignalDirection.SHORT:
+                                    amount = -amount
+                            try:
+                                await executor.signed_stop_price(
+                                    symbol,
+                                    pos_copy.current_sl_order_id,
+                                    pos_copy.is_sl_algo_order,
+                                    (
+                                        amount,
+                                        Decimal(
+                                            str(
+                                                pos_copy.managed_native_entry_price
+                                                or pos_copy.entry_price
+                                            )
+                                        ),
+                                    ),
+                                )
+                            except Exception as exc:
+                                if await self._defer_native_read_failure(executor, exc):
+                                    continue
+                                if await self._try_native_exit_before_quarantine(
+                                    executor,
+                                    symbol,
+                                    market_type,
+                                    expected_position=audited_position,
+                                ):
+                                    continue
+                            else:
+                                continue
+                            if native:
+                                async with self._get_lock_for_position(
+                                    symbol, market_type
+                                ):
+                                    current = self._active_position_get(
+                                        symbol, market_type
+                                    )
+                                    if (
+                                        current is not audited_position
+                                        or self._native_stop_audit_snapshot(current)
+                                        != audited
+                                        or key
+                                        in getattr(self, "_native_entry_recovery", ())
+                                        or key
+                                        in getattr(self, "_native_exit_reconciles", ())
+                                        or key
+                                        in getattr(self, "_native_tp_cleanups", ())
+                                        or self._native_trading_read_paused(executor)
+                                    ):
+                                        continue  # Never fence from a stale check or during exact cleanup.
+                                    await owner.quarantine()
+                            else:
+                                current = self._active_position_get(symbol, market_type)
+                                if (
+                                    not current
+                                    or current.entry_client_order_id
+                                    != pos_copy.entry_client_order_id
+                                ):
+                                    continue  # The WS finalizer won during the check.
+                        if native and self._native_trading_read_paused(executor):
+                            continue
+                        if not native:
+                            await owner.quarantine()
+                        if native:
+                            # The account may already be flat. Resolve or hide
+                            # this view rather than waiting for another candle.
+                            await self._reconcile_native_position_exit(
+                                executor,
+                                symbol,
+                                market_type,
+                                already_fenced=True,
+                                expected_position=audited_position,
+                            )
+                            if not await owner.is_quarantined():
+                                continue  # Exact recovery won after the fence.
+                        logger.error(
+                            "%s Existing stop or position could not be confirmed",
+                            pos_log_prefix,
+                        )
+                    continue
                 logger.debug(
                     f"{pos_log_prefix} SL order ID {pos_copy.current_sl_order_id} is present. OK."
                 )
@@ -8473,6 +10661,12 @@ class TradingController:
             )
             async with symbol_lock_stuck:
                 stuck_position = self._active_position_get(symbol, position_market_type)
+                if (
+                    stuck_position
+                    and stuck_position.mode == "live"
+                    and self._native_trading_read_paused()
+                ):
+                    continue
                 if stuck_position:
                     stuck_position.failed_close_attempts += 1
                     failed_attempts = stuck_position.failed_close_attempts
@@ -8497,7 +10691,10 @@ class TradingController:
             )
             self.loop.create_task(
                 self.close_position(
-                    symbol, reason_for_retry_closure, market_type=position_market_type
+                    symbol,
+                    reason_for_retry_closure,
+                    market_type=position_market_type,
+                    expected_entry_id=entry_cid,
                 ),
                 name=f"RetryCloseStuckClosing_{symbol}",
             )
@@ -9349,6 +11546,8 @@ class TradingController:
                     "SPOT" if market_type == "spot" else "FUTURES"
                 )
             executor = self._executor_for_market_type(market_type, mode=mode)
+            if mode == "live" and self._native_trading_read_paused(executor):
+                return
             if not executor:
                 logger.error(
                     f"{log_prefix} No executor found for mode='{mode}', market='{market_type}'. Signal ignored."
@@ -9781,6 +11980,44 @@ class TradingController:
                 return
 
             final_initial_quantity = initial_quantity_adj
+            entry_client_order_id = f"x-entry-{uuid.uuid4().hex[:14]}"
+            candle_time = pair_info.get("timestamp_dt")
+            managed_entry = getattr(executor, "durable_order_ids", False) is True
+            if managed_entry:
+                from bot_module.trading_ownership import (
+                    candle_order_id,
+                    webhook_order_id,
+                )
+
+                webhook_event = pair_info.get("trading_webhook_event")
+                if instance_config_id and webhook_event:
+                    entry_client_order_id = webhook_order_id(
+                        instance_config_id,
+                        market_type,
+                        signal.symbol,
+                        signal.direction.name,
+                        str(webhook_event),
+                    )
+                elif (
+                    instance_config_id
+                    and not pair_info.get("trading_webhook")
+                    and isinstance(candle_time, datetime)
+                ):
+                    entry_client_order_id = candle_order_id(
+                        instance_config_id,
+                        market_type,
+                        signal.symbol,
+                        signal.direction.name,
+                        pair_info.get("timeframe"),
+                        candle_time,
+                    )
+                else:
+                    logger.warning(
+                        "%s Entry skipped without a stable order identifier", log_prefix
+                    )
+                    return
+                if not await executor.entry_available(entry_client_order_id):
+                    return
             # HEDGE SYNC_STEP: quantize to the shared lot step so both legs
             # open identical volumes despite different exchange lot grids.
             # On sync failure the own entry is aborted AND the sibling is
@@ -9801,7 +12038,6 @@ class TradingController:
                     f"{log_prefix} Hedge SYNC_STEP applied. Final Qty: "
                     f"{final_initial_quantity} (was {initial_quantity_adj})."
                 )
-            entry_client_order_id = f"x-entry-{uuid.uuid4().hex[:14]}"
             if executor and hasattr(executor, "format_client_order_id"):
                 formatted_cid = executor.format_client_order_id(entry_client_order_id)
                 if formatted_cid:
@@ -9973,6 +12209,66 @@ class TradingController:
                     ):
                         dca_management_params = copy.deepcopy(rule.get("params", {}))
 
+            if mode == "live" and getattr(executor, "exchange_id", None) == "risex":
+                management = (running_instance_config or {}).get("config_data", {})
+                exchange_trailing = any(
+                    block.get("type") == "trailing_stop"
+                    and block.get("params", {}).get("mode") == "exchange"
+                    for block in management.get(
+                        "positionManagement", management.get("management", [])
+                    )
+                )
+                if not await self._check_risex_entry_stop(
+                    executor,
+                    signal.symbol,
+                    final_initial_quantity,
+                    entry_order_params.get("price")
+                    or signal.trigger_price
+                    or signal.entry_price
+                    or pair_info.get("last_price"),
+                    signal.stop_loss,
+                    no_stop=signal.no_stop_loss
+                    or (signal.details or {}).get("no_stop_loss") is True,
+                    exchange_trailing=exchange_trailing,
+                    take_profit=max(
+                        (target.price for target in signal.partial_targets or ()),
+                        default=signal.take_profit,
+                    )
+                    or signal.take_profit,
+                ):
+                    self.trade_logger.log_event(
+                        event_type="SIGNAL_REJECTED",
+                        data={
+                            "symbol": signal.symbol,
+                            "strategy": signal.strategy_name,
+                            "reason": "RISEx: configured exchange stop could not be verified before entry",
+                        },
+                    )
+                    return
+
+            if mode == "live" and getattr(executor, "exchange_id", None) == "decibel":
+                from bot_module.exchanges.native.decibel_gas_plan import (
+                    initial_live_decibel_plan,
+                )
+
+                try:
+                    entry_order_params["native_gas_future_operations"] = (
+                        initial_live_decibel_plan(
+                            mode, executor, signal, config_data_for_signal
+                        )
+                    )
+                except ValueError as exc:
+                    logger.warning(f"{log_prefix} {exc}; entry not submitted")
+                    self.trade_logger.log_event(
+                        event_type="SIGNAL_REJECTED",
+                        data={
+                            "symbol": signal.symbol,
+                            "strategy": signal.strategy_name,
+                            "reason": str(exc),
+                        },
+                    )
+                    return
+
             # Create position BEFORE placing the order to avoid race condition
             # when ORDER_UPDATE arrives before the position is added to _active_positions
             new_position = LivePosition(
@@ -10038,12 +12334,14 @@ class TradingController:
                 logger.debug(
                     f"{log_prefix} Prepared entry order params: {entry_order_params}"
                 )
+                _entry_send_ts = time.time()
                 entry_order_response = await executor.place_order(
                     symbol=symbol_arg,
                     side=side_arg,
                     order_type=type_arg,
                     **entry_order_params,
                 )
+                _entry_ack_ts = time.time()
                 logger.info(
                     f"{log_prefix} Executor place_order response: {entry_order_response}"
                 )
@@ -10102,14 +12400,49 @@ class TradingController:
             entry_order_status_resp = entry_order_response.get(
                 "status", "UNKNOWN"
             ).upper()
+
+            if self._native_ladder_executor(executor):
+                symbol_lock_update = self._get_lock_for_position(
+                    signal.symbol, market_type
+                )
+                async with symbol_lock_update:
+                    position = self._active_position_get(signal.symbol, market_type)
+                    if (
+                        not position
+                        or position.entry_client_order_id != entry_client_order_id
+                    ):
+                        return
+                    position.entry_order_id = entry_order_id_resp
+                    position.entry_order_status = entry_order_status_resp
+                self.trade_logger.log_event(
+                    event_type="ORDER_PLACED",
+                    data={"order_type": "ENTRY", **entry_order_response},
+                )
+                self.loop.create_task(
+                    self._confirm_market_entry_short_poll(
+                        signal.symbol,
+                        entry_order_id_resp,
+                        entry_client_order_id,
+                        market_type,
+                    ),
+                    name=f"ConfirmNativeEntry_{signal.symbol}",
+                )
+                self.loop.create_task(self._save_runtime_state())
+                return  # Native notifications and protection require an exact fill.
+
             position_status_init = "PENDING_ENTRY"
             calculated_entry_price_for_pos = None
 
             if signal.mode == OrderMode.MARKET and entry_order_status_resp == "FILLED":
                 position_status_init = "OPEN"
-                avg_price_from_resp_market_str = entry_order_response.get(
-                    "avgPrice", entry_order_response.get("price")
-                )
+                if managed_entry:
+                    avg_price_from_resp_market_str = entry_order_response.get(
+                        "executionAverage"
+                    )
+                else:
+                    avg_price_from_resp_market_str = entry_order_response.get(
+                        "avgPrice", entry_order_response.get("price")
+                    )
                 avg_price_from_resp_market = (
                     float(avg_price_from_resp_market_str)
                     if avg_price_from_resp_market_str
@@ -10128,6 +12461,9 @@ class TradingController:
 
                 if avg_price_from_resp_market > 0:
                     calculated_entry_price_for_pos = avg_price_from_resp_market
+                elif managed_entry:
+                    # An acknowledgement alone cannot finalize a managed fill.
+                    position_status_init = "PENDING_ENTRY"
                 else:
                     logger.error(
                         f"{log_prefix} Could not determine entry price for immediately FILLED MARKET order. Using trigger_price ({signal.trigger_price}) fallback."
@@ -10179,9 +12515,39 @@ class TradingController:
                     resp_cid = entry_order_response.get("clientOrderId")
                     if resp_cid and position.entry_client_order_id != str(resp_cid):
                         position.entry_client_order_id = str(resp_cid)
+                    try:
+                        from bot_module.execution_telemetry import (
+                            capture_entry_execution_snapshot,
+                        )
 
-                    # Only update status from PENDING_ENTRY. If WS already set it to OPEN/CLOSED, don't revert.
-                    if position.status == "PENDING_ENTRY":
+                        _details = (
+                            dict(position.signal_details)
+                            if isinstance(position.signal_details, dict)
+                            else {}
+                        )
+                        _details["execution_snapshot"] = (
+                            capture_entry_execution_snapshot(
+                                pair_info=pair_info,
+                                signal_price=signal.trigger_price or signal.entry_price,
+                                order_type=type_arg,
+                                send_ts=_entry_send_ts,
+                                ack_ts=_entry_ack_ts,
+                                response=entry_order_response
+                                if isinstance(entry_order_response, dict)
+                                else None,
+                            )
+                        )
+                        position.signal_details = _details
+                    except Exception as e_snap:
+                        logger.debug(
+                            f"{log_prefix} Execution snapshot skipped: {e_snap}"
+                        )
+
+                    # Managed fills transition to OPEN inside the fill handler.
+                    # Leave any status already confirmed by the stream intact.
+                    if position.status == "PENDING_ENTRY" and not (
+                        managed_entry and position_status_init == "OPEN"
+                    ):
                         position.status = position_status_init
                         if position_status_init == "OPEN":
                             position.time_status_open = time.time()
@@ -10424,7 +12790,14 @@ class TradingController:
                         symbol=signal.symbol,
                         order_id=entry_order_id_resp,
                         client_order_id=entry_client_order_id,
-                        avg_fill_price=new_position.entry_price,
+                        # Preserve the signal price on the position for the
+                        # slippage guard, but pass the exchange fill through
+                        # for the managed checkpoint.
+                        avg_fill_price=(
+                            calculated_entry_price_for_pos
+                            if managed_entry and calculated_entry_price_for_pos
+                            else new_position.entry_price
+                        ),
                         cumulative_filled_qty=float(
                             entry_order_response.get("executedQty", 0)
                         ),
@@ -10458,6 +12831,154 @@ class TradingController:
             async with self._processing_signal_lock:
                 if processing_key in self._processing_signal_for_symbol:
                     self._processing_signal_for_symbol.remove(processing_key)
+
+    async def _notify_confirmed_native_entry(self, position, market_type):
+        if self.telegram_notifier:
+            await self.telegram_notifier.new_position(
+                symbol=position.symbol,
+                direction=position.direction,
+                entry_price=position.entry_price,
+                quantity=position.remaining_quantity,
+                base_asset=position.symbol.removesuffix("USDT").removesuffix("USDC"),
+                stop_loss=position.current_sl_price or position.initial_stop_loss,
+                take_profit=position.initial_take_profit,
+                strategy=position.strategy,
+                client_order_id=position.entry_client_order_id,
+                signal_details=position.signal_details,
+                partial_targets_info=[
+                    {"price": p.target_price, "quantity": p.quantity}
+                    for p in position.partial_tp_orders
+                ],
+                tick_size=await self._get_market_info(
+                    position.symbol, "tick_size", market_type=market_type
+                )
+                or config.DEFAULT_TICK_SIZE,
+                chat_id=self.user_telegram_chat_id,
+                market_type=market_type,
+                leverage=self._leverage_for_position(position),
+                api_key_name=self.api_key_name,
+            )
+        if position.user_id:
+            async with self._owned_session() as db_session:
+                user = await crud.admin_get_user_details(db_session, position.user_id)
+            if user and user.push_subscription:
+                await asyncio.to_thread(
+                    send_push_notification,
+                    subscription_info=user.push_subscription,
+                    title="Position opened!",
+                    body=f"Opened {position.direction.name} position for {position.symbol} ({position.strategy})",
+                    tag=f"position-opened-{position.entry_client_order_id}",
+                )
+
+    async def _confirm_native_entry(
+        self, executor, symbol, order_id, client_ref, market_type
+    ):
+        from bot_module.exchanges.native.position_lifecycle import (
+            TERMINAL,
+            matching_order,
+        )
+
+        lock = self._get_lock_for_position(symbol, market_type)
+        async with lock:
+            position = self._active_position_get(symbol, market_type)
+            if (
+                not position
+                or position.status != "PENDING_ENTRY"
+                or position.entry_client_order_id != client_ref
+                or not order_id
+                or str(position.entry_order_id) != str(order_id)
+            ):
+                return True
+            side = "BUY" if position.direction == SignalDirection.LONG else "SELL"
+        row = matching_order(
+            await executor.fetch_order_event(symbol, order_id),
+            symbol,
+            order_id,
+            side,
+            reduce_only=False,
+        )
+        if not row or row["X"] not in TERMINAL:
+            return False
+        qty = Decimal(row["z"])
+        if not qty:
+            async with lock:
+                current = self._active_position_get(symbol, market_type)
+                if current is position and current.status == "PENDING_ENTRY":
+                    logger.info(
+                        "Native entry %s ended %s with zero fill", order_id, row["X"]
+                    )
+                    self._active_position_pop(symbol, market_type)
+            await self._save_runtime_state()
+            await self._publish_state_to_redis()
+            return True
+
+        average = Decimal(row["ap"])
+        if not average.is_finite() or average <= 0:
+            return False
+
+        # The first confirmation wins against a concurrent REST/WS wake-up.
+        async with lock:
+            current = self._active_position_get(symbol, market_type)
+            if current is not position or current.status != "PENDING_ENTRY":
+                return True
+            key = symbol, str(order_id)
+            confirming = self.__dict__.setdefault("_confirming_native_entries", set())
+            if key in confirming:
+                return False
+            confirming.add(key)
+            position.entry_order_status = row["X"]
+            # Keep the venue's exact decimal for ownership and protection;
+            # the strategy can still use floats.
+            position.managed_native_entry_price = str(average)
+        try:
+            await self._handle_entry_fill(
+                symbol,
+                order_id,
+                client_ref,
+                float(average),
+                float(qty),
+                [],
+                is_final_fill_status=True,
+                market_type=market_type,
+            )
+            async with lock:
+                current = self._active_position_get(symbol, market_type)
+                confirmed = current is position and current.status == "OPEN"
+            if confirmed:
+                self.loop.create_task(
+                    self._notify_confirmed_native_entry(position, market_type),
+                    name=f"NotifyNativeFill_{symbol}_{order_id}",
+                )
+            return True
+        finally:
+            confirming.discard(key)
+
+    async def _close_native_rejected_entry(
+        self,
+        position,
+        market_type,
+        reason="ENTRY_SLIPPAGE_GUARD",
+    ):
+        owner, _ = self.trading_checkpoint
+        symbol = position.symbol
+        # Checkpoint actual exposure and the closing reason before a first IOC.
+        # A fence may freeze the recovery checkpoint immediately afterwards.
+        await self._save_runtime_state()
+        try:
+            # Block any exposure-increasing operation during emergency close.
+            async with owner.hold_native_exit_check():
+                await self.close_position(
+                    symbol,
+                    reason,
+                    market_type=market_type,
+                    expected_entry_id=position.entry_client_order_id,
+                )
+        finally:
+            # Fence new exposure until reconciliation. A distinct bounded
+            # Testnet retry requires an independently proved zero-fill IOC.
+            async with self._get_lock_for_position(symbol, market_type):
+                if self._active_position_get(symbol, market_type) is position:
+                    await owner.quarantine()
 
     async def _confirm_market_entry_short_poll(
         self,
@@ -10506,6 +13027,16 @@ class TradingController:
                         f"{log_prefix} No executor for short-poll (attempt {attempt})."
                     )
                     continue
+                if self._native_ladder_executor(executor):
+                    if await self._confirm_native_entry(
+                        executor,
+                        symbol,
+                        entry_order_id,
+                        entry_client_order_id,
+                        market_type,
+                    ):
+                        return
+                    continue  # Never adopt a same-symbol native balance as our fill.
                 exchange_positions = (await executor.get_open_positions()) or []
                 match = next(
                     (
@@ -10519,6 +13050,11 @@ class TradingController:
                 if match:
                     exch_qty = abs(float(match.get("positionAmt", 0)))
                     exch_entry = float(match.get("entryPrice") or 0)
+                    if (
+                        getattr(executor, "durable_order_ids", False) is True
+                        and not exch_entry > 0
+                    ):
+                        continue
                     logger.info(
                         f"{log_prefix} WS silent but exchange reports active position "
                         f"(qty={exch_qty}, entry={exch_entry}). Confirming via _handle_entry_fill."
@@ -10662,6 +13198,16 @@ class TradingController:
                 client_order_id=client_order_id,
             )
 
+            testnet_fraction = (
+                getattr(
+                    executor_for_entry_fill, "testnet_entry_tp_guard_fraction", None
+                )
+                if position.mode == "live"
+                and self._native_testnet_executor(executor_for_entry_fill)
+                else None
+            )
+            planned_entry = position.trigger_price or position.entry_price
+
             # ENTRY SLIPPAGE GUARD (final fills only): if the fill landed too
             # far from the signal price in a fast market, the signal-anchored
             # TP is already dead (it would fill instantly for ~zero, followed
@@ -10675,6 +13221,8 @@ class TradingController:
                     )
                 except (TypeError, ValueError):
                     _slip_frac = 0.5
+                if testnet_fraction is not None:
+                    _slip_frac = float(testnet_fraction)
                 _intended_entry = position.entry_price
                 _tp_ref = position.initial_take_profit
                 if (
@@ -10698,15 +13246,48 @@ class TradingController:
                             f"{_slipped:.8f} from signal {_intended_entry:.8f} (> {_slip_frac * 100:.0f}% of TP "
                             f"distance {_tp_distance:.8f}). Closing immediately instead of running a stillborn position."
                         )
-                        self.loop.create_task(
-                            self.close_position(
+                        if self._native_ladder_executor(executor_for_entry_fill):
+                            # The scoped close compares its actual exposure to
+                            # this record, not the pre-rounding signed intent.
+                            position.entry_price = avg_fill_price
+                            position.initial_quantity = cumulative_filled_qty
+                            position.remaining_quantity = cumulative_filled_qty
+                            position.status = "CLOSING"
+                            position.exit_reason = "ENTRY_SLIPPAGE_GUARD"
+                            close = self._close_native_rejected_entry(
+                                position, market_type
+                            )
+                        else:
+                            close = self.close_position(
                                 symbol,
                                 "ENTRY_SLIPPAGE_GUARD",
                                 market_type=market_type,
-                            ),
-                            name=f"CloseSlippageGuard_{symbol}",
+                            )
+                        self.loop.create_task(
+                            close, name=f"CloseSlippageGuard_{symbol}"
                         )
                         return
+
+            if (
+                is_final_fill_status
+                and testnet_fraction is not None
+                and planned_entry
+                and planned_entry > 0
+                and avg_fill_price > 0
+            ):
+                # Native Testnet permits a real fill far from a sparse candle's
+                # close. Preserve designed target distances and fractions.
+                fill_delta = Decimal(str(avg_fill_price)) - Decimal(str(planned_entry))
+                if position.initial_take_profit:
+                    position.initial_take_profit = float(
+                        Decimal(str(position.initial_take_profit)) + fill_delta
+                    )
+                if position.original_partial_targets_plan:
+                    position.original_partial_targets_plan = [
+                        replace(target, price=float(price))
+                        for target in position.original_partial_targets_plan
+                        if (price := Decimal(str(target.price)) + fill_delta) > 0
+                    ]
 
             effective_entry_price_candidate = avg_fill_price
 
@@ -10803,7 +13384,10 @@ class TradingController:
             ):
                 original_signal_sl = position.initial_stop_loss  # From signal
                 original_signal_entry_price = (
-                    position.trigger_price or position.signal_details.get("entry_price")
+                    planned_entry
+                    if testnet_fraction is not None
+                    else position.trigger_price
+                    or (position.signal_details or {}).get("entry_price")
                 )
 
                 if (
@@ -11045,7 +13629,20 @@ class TradingController:
                     logger.critical(
                         f"{log_prefix} CRITICAL: Position {client_order_id} for {symbol} has final entry quantity {position.initial_quantity:.8f} but NO Take Profit orders could be planned! Initiating emergency close."
                     )
-                    # Save the position to pass to close_position, as it will be removed from _active_positions
+                    if self._native_ladder_executor(executor_for_entry_fill):
+                        # The scoped close needs the real position still in
+                        # memory to compare identity and read venue evidence.
+                        reason = f"EMERGENCY_NO_TP_POSSIBLE_FOR_{client_order_id}"
+                        position.status = "CLOSING"
+                        position.exit_reason = reason
+                        self.loop.create_task(
+                            self._close_native_rejected_entry(
+                                position, market_type, reason
+                            ),
+                            name=f"EmergencyCloseNoTP_{symbol}",
+                        )
+                        return
+                    # Keep the existing CEX exit path unchanged.
                     pos_for_emergency_close = LivePosition(**vars(position))
                     self._active_position_pop(symbol, market_type)
                     # SL cancellation (if it managed to be placed) will occur inside close_position
@@ -11064,18 +13661,27 @@ class TradingController:
             )
 
         # Operations AFTER releasing the lock
+        dca_after_native_stop = False
         if dca_position_to_initialize and dca_params_to_initialize:
             pair_info_for_dca_grid = {"symbol": symbol}
             if dca_position_to_initialize.entry_atr is not None:
                 pair_info_for_dca_grid["atr"] = dca_position_to_initialize.entry_atr
-            self.loop.create_task(
-                self._execute_dca_grid(
-                    dca_position_to_initialize,
-                    dca_params_to_initialize,
-                    pair_info_for_dca_grid,
-                ),
-                name=f"ExecuteDCAGridInitOnEntry_{symbol}",
+            dca_after_native_stop = (
+                dca_position_to_initialize.mode == "live"
+                and self._native_ladder_executor(executor_for_entry_fill)
+                and not self._position_is_intentional_no_sl_mode(
+                    position_to_manage_exits
+                )
             )
+            if not dca_after_native_stop:
+                self.loop.create_task(
+                    self._execute_dca_grid(
+                        dca_position_to_initialize,
+                        dca_params_to_initialize,
+                        pair_info_for_dca_grid,
+                    ),
+                    name=f"ExecuteDCAGridInitOnEntry_{symbol}",
+                )
 
         if position_to_manage_exits:
             logger.info(
@@ -11128,14 +13734,26 @@ class TradingController:
                         )  # Small pause for API cancellation processing
 
             # Placement/replacement of SL
+            stop_task = None
             if self._position_has_active_stop_target(position_to_manage_exits):
-                self.loop.create_task(
+                stop_task = self.loop.create_task(
                     self._place_stop_loss(position_to_manage_exits),
                     name=f"PlaceSL_{symbol}_{client_order_id}",
                 )
             else:
                 logger.info(
                     f"{log_prefix} No active SL target for position {position_to_manage_exits.entry_client_order_id}. SL placement skipped."
+                )
+
+            if dca_after_native_stop:
+                self.loop.create_task(
+                    self._initialize_native_dca_after_stop(
+                        dca_position_to_initialize,
+                        dca_params_to_initialize,
+                        pair_info_for_dca_grid,
+                        stop_task,
+                    ),
+                    name=f"ExecuteDCAGridInitOnEntry_{symbol}",
                 )
 
             # Placing an exchange trailing stop (if mode='exchange' in the config)
@@ -11192,6 +13810,83 @@ class TradingController:
             name=f"PublishState_EntryFill_{symbol}",
         )
 
+    @staticmethod
+    def _native_tp_client_matches(executor, stored, observed):
+        """Native client identities are exact; RISEx uses a scoped wire hash."""
+        if not stored or not observed:
+            return False
+        if str(stored) == str(observed):
+            return True
+        if getattr(executor, "exchange_id", None) != "risex" or not str(
+            stored
+        ).startswith("x-"):
+            return False
+        try:
+            from bot_module.exchanges.native.signing import risex_client_id
+
+            net = executor.accounts.network
+            scope = ":".join(
+                (net.venue, net.name, str(net.chain_id), executor.accounts.account)
+            )
+            return str(risex_client_id(scope, str(stored))) == str(observed)
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    def _native_terminal_tp_terms(self, position, tp_index, row, executor):
+        """Compare native order identity and acknowledged exchange tick/lot terms."""
+        try:
+            if not 0 <= tp_index < len(position.partial_tp_orders):
+                return False
+            tp = position.partial_tp_orders[tp_index]
+            return bool(
+                tp.order_id
+                and tp.client_order_id
+                and tp.native_orig_quantity
+                and tp.native_limit_price
+                and str(tp.order_id) == str(row["i"])
+                and self._native_tp_client_matches(
+                    executor, tp.client_order_id, row["c"]
+                )
+                and row["s"] == position.symbol
+                and row.get("o") == "LIMIT"
+                and row.get("ot", "LIMIT") == "LIMIT"
+                and Decimal(tp.native_orig_quantity).is_finite()
+                and Decimal(tp.native_limit_price).is_finite()
+                and Decimal(tp.native_orig_quantity) > 0
+                and Decimal(tp.native_limit_price) > 0
+                and row["S"]
+                == ("SELL" if position.direction == SignalDirection.LONG else "BUY")
+                and row["R"] is True
+                and Decimal(str(row["q"])) == Decimal(tp.native_orig_quantity)
+                and Decimal(str(row["p"])) == Decimal(tp.native_limit_price)
+                and Decimal(0)
+                <= Decimal(str(row["z"]))
+                <= Decimal(tp.native_orig_quantity)
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def _native_terminal_tp_candidate(self, position, tp_index, row, executor):
+        """A full terminal event is a settlement trigger, not execution evidence."""
+        if not self._native_terminal_tp_terms(position, tp_index, row, executor):
+            return False
+        tp = position.partial_tp_orders[tp_index]
+        try:
+            prior = position.managed_tp_fills.get(str(tp.order_id))
+            cumulative = Decimal(str(row["z"]))
+            return bool(
+                position.status == "OPEN"
+                and tp.status != "FILLED"
+                and not (prior and prior.get("final"))
+                and row["X"] == "FILLED"
+                and cumulative == Decimal(tp.native_orig_quantity)
+                and cumulative - Decimal(prior["quantity"] if prior else "0")
+                == Decimal(str(position.remaining_quantity))
+                > 0
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return False
+
     async def _handle_partial_tp_fill(
         self,
         symbol: str,
@@ -11202,6 +13897,12 @@ class TradingController:
         realized_pnl_from_exchange: float = 0.0,
         exchange_pnl_available: bool = False,
         market_type: Optional[str] = None,
+        *,
+        managed_fill=None,
+        exact_execution=True,
+        expected_position=None,
+        expected_tp_order_id=None,
+        native_order_event=None,
     ):
         log_prefix = f"[_HandlePartialFill:{symbol}:TPidx={tp_index}]"  # Using the index for the log
         logger.debug(
@@ -11215,8 +13916,91 @@ class TradingController:
         final_exit_client_order_id = None
 
         symbol_lock = self._get_lock_for_position(symbol, market_type)
+        # Native order feeds carry cumulative status, but not necessarily an
+        # exact last trade/fee. Route a precisely identified full TP through
+        # the bounded flat settlement proof BEFORE applying any exit delta.
+        # Acquire the owner hold outside the symbol lock (owner -> symbol).
+        if managed_fill is not None and native_order_event is not None:
+            async with symbol_lock:
+                candidate = self._active_position_get(symbol, market_type)
+                if expected_position is not None and candidate is not expected_position:
+                    return
+                if not candidate or candidate.status != "OPEN":
+                    return
+                tp = (
+                    candidate.partial_tp_orders[tp_index]
+                    if 0 <= tp_index < len(candidate.partial_tp_orders)
+                    else None
+                )
+                if expected_tp_order_id is not None and (
+                    not tp or str(tp.order_id) != expected_tp_order_id
+                ):
+                    return  # An acknowledged TP was replaced before this callback ran.
+                executor = self._executor_for_market_type(
+                    self._market_type_for_position(candidate),
+                    mode="live",
+                )
+                if (
+                    tp
+                    and tp.native_orig_quantity
+                    and tp.native_limit_price
+                    and native_order_event.get("X") == "FILLED"
+                    and not self._native_terminal_tp_terms(
+                        candidate, tp_index, native_order_event, executor
+                    )
+                    and getattr(self, "trading_checkpoint", None)
+                ):
+                    await self.trading_checkpoint[0].quarantine()
+                    return
+                terminal_tp = self._native_terminal_tp_candidate(
+                    candidate,
+                    tp_index,
+                    native_order_event,
+                    executor,
+                )
+            if (
+                terminal_tp
+                and self._native_ladder_executor(executor)
+                and getattr(self, "trading_checkpoint", None)
+            ):
+                if await self._try_native_exit_before_quarantine(
+                    executor,
+                    symbol,
+                    market_type,
+                    expected_position=candidate,
+                    terminal_tp=(tp_index, native_order_event),
+                ):
+                    return
+                async with symbol_lock:
+                    current = self._active_position_get(symbol, market_type)
+                    if (
+                        current is candidate
+                        and 0 <= tp_index < len(current.partial_tp_orders)
+                        and str(current.partial_tp_orders[tp_index].order_id)
+                        == str(native_order_event["i"])
+                    ):
+                        await self.trading_checkpoint[0].quarantine()
+                        logger.error(
+                            "Managed account %s needs take-profit reconciliation for %s: terminal settlement remained unconfirmed",
+                            self.api_key_id,
+                            symbol,
+                        )
+                return
         async with symbol_lock:
             position = self._active_position_get(symbol, market_type)
+            if expected_position is not None and position is not expected_position:
+                return
+            if (
+                native_order_event is not None
+                and expected_tp_order_id is not None
+                and (
+                    not position
+                    or tp_index >= len(position.partial_tp_orders)
+                    or str(position.partial_tp_orders[tp_index].order_id)
+                    != expected_tp_order_id
+                )
+            ):
+                return
             if not position:
                 logger.warning(
                     f"{log_prefix} Position not found for {symbol}. Fill event might be late or for already closed pos."
@@ -11229,6 +14013,13 @@ class TradingController:
                 return
 
             entry_cid_for_log = position.entry_client_order_id or symbol
+            managed_owner = getattr(self, "trading_checkpoint", None) or getattr(
+                self, "trading_canary", None
+            )
+            if managed_fill is not None and tp_index >= len(position.partial_tp_orders):
+                owner, _ = managed_owner
+                await owner.quarantine()
+                return
             ptp_info_object = position.partial_tp_orders[tp_index]
 
             logger.debug(
@@ -11241,24 +14032,107 @@ class TradingController:
                 )
                 return
 
-            # Updating information about partial TP
-            filled_quantity_for_this_tp = (
-                ptp_info_object.quantity
-            )  # Assuming that partial TP is always fully executed
-            ptp_info_object.status = "FILLED"
-            ptp_info_object.fill_price = fill_price
-            ptp_info_object.commission = commission
-            self._append_execution_event(
-                position,
-                event_type="EXIT",
-                execution_type="PARTIAL_TAKE_PROFIT",
-                price=fill_price,
-                quantity=filled_quantity_for_this_tp,
-                order_id=ptp_info_object.order_id,
-                client_order_id=ptp_info_object.client_order_id,
-                commission=commission,
-                commission_asset=commission_asset,
+            filled_quantity_for_this_tp = ptp_info_object.quantity
+            new_status = "FILLED"
+            if managed_fill is not None:
+                from bot_module.trading_ownership import (
+                    TradingWriteBlocked,
+                    managed_exit_delta,
+                )
+
+                ref, cumulative, latest_qty, status = managed_fill
+                try:
+                    if (
+                        str(ptp_info_object.order_id) != ref
+                        or cumulative > ptp_info_object.quantity
+                    ):
+                        raise TradingWriteBlocked(
+                            "Take-profit reference or quantity differs"
+                        )
+                    executor = self._executor_for_market_type(
+                        self._market_type_for_position(position), mode="live"
+                    )
+                    update = await managed_exit_delta(
+                        executor,
+                        symbol,
+                        ref,
+                        "SELL" if position.direction == SignalDirection.LONG else "BUY",
+                        position.managed_tp_fills.get(ref),
+                        cumulative,
+                        fill_price,
+                        latest_qty,
+                        status != "PARTIALLY_FILLED",
+                        commission,
+                        commission_asset,
+                        realized_pnl_from_exchange
+                        if exchange_pnl_available or realized_pnl_from_exchange
+                        else None,
+                        exact_trade=exact_execution,
+                    )
+                    if update is None:
+                        return
+                    if Decimal(str(update.quantity)) > Decimal(
+                        str(position.remaining_quantity)
+                    ) or (
+                        status == "PARTIALLY_FILLED"
+                        and update.quantity == position.remaining_quantity
+                    ):
+                        raise TradingWriteBlocked(
+                            "Missing or inconsistent take-profit execution evidence"
+                        )
+                except TradingWriteBlocked:
+                    owner, _ = managed_owner
+                    await owner.quarantine()
+                    logger.error(
+                        "Managed account %s needs take-profit reconciliation for %s",
+                        self.api_key_id,
+                        symbol,
+                    )
+                    return
+                position.managed_tp_fills[ref] = update.checkpoint
+                filled_quantity_for_this_tp = update.quantity
+                fill_price = update.price
+                commission, commission_asset = update.commission, update.asset
+                exchange_pnl_available = update.pnl is not None
+                realized_pnl_from_exchange = update.pnl or 0.0
+                new_status = (
+                    status if status in {"FILLED", "PARTIALLY_FILLED"} else "CANCELLED"
+                )
+            ptp_info_object.status = (
+                "PENDING" if new_status == "PARTIALLY_FILLED" else new_status
             )
+            if managed_fill is not None:
+                ptp_info_object.fill_price = float(
+                    Decimal(update.checkpoint["value"])
+                    / Decimal(update.checkpoint["quantity"])
+                )
+            else:
+                ptp_info_object.fill_price = fill_price
+            if managed_fill is None or filled_quantity_for_this_tp:
+                ptp_info_object.commission = (
+                    (ptp_info_object.commission or 0) + commission
+                    if managed_fill
+                    else commission
+                )
+                self._append_execution_event(
+                    position,
+                    event_type="EXIT",
+                    execution_type="PARTIAL_TAKE_PROFIT",
+                    price=fill_price,
+                    quantity=filled_quantity_for_this_tp,
+                    order_id=ptp_info_object.order_id,
+                    client_order_id=ptp_info_object.client_order_id,
+                    commission=commission,
+                    commission_asset=commission_asset,
+                    **(
+                        {
+                            "native_fill_ref": f"tp:{ref}:{Decimal(update.checkpoint['quantity']).normalize()}"
+                        }
+                        if managed_fill is not None
+                        and self._native_ladder_executor(executor)
+                        else {}
+                    ),
+                )
             logger.info(
                 f"{log_prefix} PTP #{tp_index + 1} (Target: {ptp_info_object.target_price:.8f}) marked as FILLED. Qty: {filled_quantity_for_this_tp:.8f} @ {fill_price:.8f}"
             )
@@ -11277,12 +14151,20 @@ class TradingController:
 
             # Updating the remaining quantity in the position
             old_remaining_qty = position.remaining_quantity
-            position.remaining_quantity -= filled_quantity_for_this_tp
+            if managed_fill is not None:
+                position.remaining_quantity = float(
+                    Decimal(str(position.remaining_quantity))
+                    - Decimal(str(filled_quantity_for_this_tp))
+                )
+            else:
+                position.remaining_quantity -= filled_quantity_for_this_tp
             logger.info(
                 f"{log_prefix} Final check in _handle_partial_tp_fill for {symbol}. New remaining_quantity: {position.remaining_quantity}, Initial: {position.initial_quantity}, Status: {position.status}"
             )
             if position.remaining_quantity < 0:
                 position.remaining_quantity = 0  # Should not be negative
+            if new_status == "PARTIALLY_FILLED" and position.remaining_quantity > 0:
+                return
             logger.info(
                 f"{log_prefix} Position remaining quantity updated: {old_remaining_qty:.8f} -> {position.remaining_quantity:.8f}"
             )
@@ -11310,7 +14192,11 @@ class TradingController:
             if position.remaining_quantity == 0.0:
                 position_closed_fully_by_this_tp = True
             else:
-                if position.move_sl_to_be_enabled and not position.is_stop_at_be:
+                if (
+                    new_status == "FILLED"
+                    and position.move_sl_to_be_enabled
+                    and not position.is_stop_at_be
+                ):
                     num_prev_filled_tps = sum(
                         1
                         for ptp in position.partial_tp_orders[:tp_index]
@@ -11371,7 +14257,11 @@ class TradingController:
                 )
 
         # Notification is sent even if SL moves to BE, as these are different events
-        if not position_closed_fully_by_this_tp and self.telegram_notifier:
+        if (
+            new_status == "FILLED"
+            and not position_closed_fully_by_this_tp
+            and self.telegram_notifier
+        ):
             # Get current position data AGAIN, as it might have changed
             # Alternatively, if we are sure that the necessary data is in ptp_info_object and position (snapshot under lock), they can be used
             current_pos_for_tg: Optional[LivePosition] = None
@@ -11430,6 +14320,8 @@ class TradingController:
         market_type: Optional[str] = None,
         price_source: Optional[str] = None,
         closed_quantity: Optional[float] = None,
+        expected_native_entry: Optional[str] = None,
+        expected_native_position: Optional[LivePosition] = None,
     ):
         # order_id and client_order_id here are the IDs of the order that TRIGGERED the final exit
         log_prefix = f"[_HandleFinalExit:{symbol}:{reason}]"
@@ -11456,6 +14348,29 @@ class TradingController:
                 )
                 return
 
+            if (
+                expected_native_position is not None
+                and position is not expected_native_position
+            ) or (
+                expected_native_entry is not None
+                and (
+                    position.entry_client_order_id != expected_native_entry
+                    or closed_quantity != position.remaining_quantity
+                )
+            ):
+                return  # A concurrent fill/replacement changed the audited residual.
+            if position.mode == "live" and getattr(self, "trading_checkpoint", None):
+                executor = self._executor_for_market_type(
+                    self._market_type_for_position(position), mode="live"
+                )
+                if self._native_ladder_executor(executor) and (
+                    not order_id or not exit_price > 0
+                ):
+                    logger.warning(
+                        "No exact order/price for native exit %s; leaving it unverified",
+                        symbol,
+                    )
+                    return
             logger.info(
                 f"{log_prefix} Processing final exit. Current pos status: {position.status}."
             )
@@ -11463,7 +14378,14 @@ class TradingController:
             # HEDGE RACE: for RACE_FINAL_MARKET groups, ask the sibling leg
             # to market-close (fire-and-forget; own SL/TP stays the safety net).
             try:
-                self._maybe_publish_hedge_race_close(position, reason)
+                if (
+                    getattr(self, "trading_checkpoint", None)
+                    and position.mode == "live"
+                ):
+                    if not reason or "HEDGE_" not in reason.upper():
+                        await self._record_managed_hedge_close(position, reason)
+                else:
+                    self._maybe_publish_hedge_race_close(position, reason)
             except Exception as e_hedge:
                 logger.warning(
                     f"{log_prefix} Hedge race publish failed (non-fatal): {e_hedge}"
@@ -11472,8 +14394,25 @@ class TradingController:
             # Collect order IDs for cancellation BEFORE the position is deleted or its status changes such that,
             # that _cancel_all_exit_orders will not be able to find them.
             # Exclude the order that has already been filled and triggered this exit (order_id).
-            if position.current_sl_order_id is not None and (
-                order_id is None or str(position.current_sl_order_id) != str(order_id)
+            managed = (
+                getattr(self, "trading_checkpoint", None) and position.mode == "live"
+            )
+            stop_fill = (
+                position.managed_stop_fills.get(str(position.current_sl_order_id))
+                if managed
+                else None
+            )
+            if (
+                position.current_sl_order_id is not None
+                and (
+                    order_id is None
+                    or str(position.current_sl_order_id) != str(order_id)
+                )
+                and not (
+                    stop_fill
+                    and stop_fill["final"]
+                    and stop_fill.get("execution_ref") == str(order_id)
+                )
             ):
                 executor_cancel_early = self._executor_for_market_type(
                     self._market_type_for_position(position), mode=position.mode
@@ -11572,11 +14511,27 @@ class TradingController:
                     commission_asset=commission_asset,
                 )
 
-            # Sum commissions for all partial TPs and the current event
+            managed_tps = position.managed_tp_fills if managed else {}
+            managed_stops = (
+                {
+                    ref: fill
+                    for ref, fill in position.managed_stop_fills.items()
+                    if fill.get("execution_ref", ref) != str(order_id)
+                }
+                if managed
+                else {}
+            )
+            for fill in (*managed_tps.values(), *managed_stops.values()):
+                total_commission_calculated += Decimal(fill.get("commission", "0"))
+            # Sum commissions for older partial TPs and the current event.
             for ptp_order in position.partial_tp_orders:
-                if ptp_order.commission is not None:
+                if (
+                    ptp_order.commission is not None
+                    and str(ptp_order.order_id) not in managed_tps
+                ):
                     total_commission_calculated += Decimal(str(ptp_order.commission))
-            total_commission_calculated += Decimal(str(commission))
+            if str(order_id) not in managed_tps:
+                total_commission_calculated += Decimal(str(commission))
 
             # PRIORITY: Real PnL from the exchange ('rp' field from Binance Futures WebSocket)
             # accumulated_realized_pnl_from_exchange contains PnL from already closed partial TPs.
@@ -11585,7 +14540,10 @@ class TradingController:
                 + realized_pnl_from_exchange
             )
 
-            if exchange_pnl_available:
+            if exchange_pnl_available and all(
+                fill.get("exchange_pnl", True)
+                for fill in (*managed_tps.values(), *managed_stops.values())
+            ):
                 # Use PnL from the exchange, even if it is 0.0 (this is a valid result).
                 position.pnl = total_exchange_realized_pnl
                 logger.info(
@@ -11597,9 +14555,17 @@ class TradingController:
             else:
                 # Fallback: calculated PnL (if the exchange did not return 'rp', for example for spot)
                 total_pnl_calculated = Decimal("0.0")
+                for fill in (*managed_tps.values(), *managed_stops.values()):
+                    pnl = Decimal(fill["value"]) - entry_price_dec * Decimal(
+                        fill["quantity"]
+                    )
+                    total_pnl_calculated += (
+                        -pnl if position.direction == SignalDirection.SHORT else pnl
+                    )
                 for ptp_order in position.partial_tp_orders:
                     if (
                         ptp_order.status == "FILLED"
+                        and str(ptp_order.order_id) not in managed_tps
                         and ptp_order.fill_price is not None
                         and entry_price_dec > 0
                     ):
@@ -11690,7 +14656,60 @@ class TradingController:
             or self.executors.get("live")
         )
 
-        if orders_to_cancel_after_lock and executor_for_cancel:
+        native_tp = (
+            reason == "TAKE_PROFIT"
+            and executor_for_cancel
+            and resolved_mode == "live"
+            and getattr(self, "trading_checkpoint", None)
+            and self._native_ladder_executor(executor_for_cancel)
+            and (
+                price_source == "native_execution_history"
+                or position_to_process_copy.managed_tp_fills.get(str(order_id), {}).get(
+                    "final"
+                )
+                is True
+            )
+        )
+        native_cleanup = native_tp or (
+            price_source == "native_execution_history"
+            and executor_for_cancel
+            and resolved_mode == "live"
+            and getattr(self, "trading_checkpoint", None)
+            and self._native_ladder_executor(executor_for_cancel)
+        )
+        if native_cleanup:
+            owner, _ = self.trading_checkpoint
+            cleanup_key = self._position_key(symbol, resolved_market)
+            cleanups = self.__dict__.setdefault("_native_tp_cleanups", set())
+            cleanups.add(cleanup_key)
+            try:
+                async with asyncio.timeout(10):
+                    clean = await self._cleanup_verified_native_tp(
+                        executor_for_cancel,
+                        symbol,
+                        {
+                            (sym, bool(algo), str(ref))
+                            for sym, ref, _, algo in orders_to_cancel_after_lock
+                            if ref
+                        }
+                        | {
+                            (symbol, False, str(ref))
+                            for ref in position_to_process_copy.grid_order_ids
+                            if str(ref) != str(order_id)
+                        },
+                    )
+            except Exception:
+                clean = False
+                logger.warning(
+                    "Native TP sibling cleanup is not yet confirmed for %s",
+                    symbol,
+                    exc_info=True,
+                )
+            finally:
+                cleanups.discard(cleanup_key)
+            if not clean:
+                await owner.quarantine()
+        if not native_cleanup and orders_to_cancel_after_lock and executor_for_cancel:
             is_okx_or_weex = any(
                 x in str(getattr(self, "api_key_name", "")).lower()
                 or x in str(getattr(executor_for_cancel, "exchange_id", "")).lower()
@@ -11755,8 +14774,8 @@ class TradingController:
                     )
 
         # HARD RESET: Cancel ALL open orders for this symbol to be 100% safe
-        # This should ALWAYS happen when closing a position, even if the orders_to_cancel_after_lock list is empty
-        if executor_for_cancel:
+        # Exact managed native closes use the scoped cleanup above instead.
+        if executor_for_cancel and not native_cleanup:
             logger.info(
                 f"{log_prefix} Triggering symbol-wide 'Hard Reset' order cancellation for {symbol}."
             )
@@ -12181,6 +15200,15 @@ class TradingController:
                                     trade_mode=trade_mode_for_db,
                                 )
                                 await db.commit()  # Committing transaction
+                                if native_tp and getattr(
+                                    executor_for_cancel, "sandbox", False
+                                ):
+                                    self._native_testnet_closed_tp = (
+                                        position_to_process_copy.entry_client_order_id,
+                                        str(order_id),
+                                        exit_uuid,
+                                        time.monotonic() + 75,
+                                    )
                                 logger.info(
                                     f"{log_prefix} Successfully saved trade to database."
                                 )
@@ -12222,7 +15250,8 @@ class TradingController:
                         try:
                             # 1. Testnet and paper trades must NEVER participate in trade mining
                             is_paper = (
-                                getattr(position_to_process_copy, "mode", "live") == "paper"
+                                getattr(position_to_process_copy, "mode", "live")
+                                == "paper"
                                 or str(trade_mode_for_db).lower() == "paper"
                             )
                             pos_market_type = getattr(
@@ -12243,7 +15272,10 @@ class TradingController:
                             clean_exch = str(exch_id).lower().replace("_testnet", "")
                             is_testnet = bool(
                                 getattr(executor_obj, "sandbox", False)
-                                or getattr(config, "ACTIVE_TRADING_ENVIRONMENT", "mainnet") == "testnet"
+                                or getattr(
+                                    config, "ACTIVE_TRADING_ENVIRONMENT", "mainnet"
+                                )
+                                == "testnet"
                                 or str(exch_id).lower().endswith("_testnet")
                             )
 
@@ -12259,11 +15291,27 @@ class TradingController:
                                 or notifs.get("share_telemetry")
                             )
 
+                            from bot_module.exchanges.native.mining_scope import (
+                                is_native_mining_exchange,
+                                native_mainnet_mining_venue,
+                            )
+
+                            native_mining = is_native_mining_exchange(exch_id)
                             if is_paper or is_testnet:
                                 logger.info(
                                     f"{log_prefix} Skipping trade telemetry: trade is on {'paper' if is_paper else 'testnet'} ({exch_id})."
                                 )
                                 share_enabled = False
+                            if native_mining:
+                                # Do not turn anonymous telemetry consent or an
+                                # external node into native mining consent.
+                                share_enabled = (
+                                    share_enabled
+                                    and mining_on
+                                    and self.api_key_id is not None
+                                    and os.getenv("IS_CENTRAL_HUB", "false").lower()
+                                    == "true"
+                                )
 
                             if share_enabled:
                                 mining_config = await self._get_mining_config_from_hub()
@@ -12305,10 +15353,20 @@ class TradingController:
                                     str(e).lower().replace("_testnet", "")
                                     for e in eligible_exchanges
                                 ]
-                                is_eligible = (
-                                    (clean_exch in eligible_clean)
-                                    or (lookup_key in eligible_clean)
+                                is_eligible = (clean_exch in eligible_clean) or (
+                                    lookup_key in eligible_clean
                                 )
+
+                                if native_mining:
+                                    is_eligible = (
+                                        native_mainnet_mining_venue(
+                                            exch_id,
+                                            market_type_norm,
+                                            trade_mode_for_db,
+                                            eligible_exchanges,
+                                        )
+                                        is not None
+                                    )
 
                                 if is_mining_enabled and is_eligible:
                                     strategy_config_id = trade_data_for_db.get(
@@ -12715,6 +15773,44 @@ class TradingController:
                                         or _calc_session
                                     )
 
+                                    from bot_module.execution_telemetry import (
+                                        build_telemetry_market_context,
+                                    )
+
+                                    _enriched_market_context = build_telemetry_market_context(
+                                        session=_session_val,
+                                        natr=_natr_val,
+                                        adx=_adx_val,
+                                        volume_ratio=_vol_ratio_val,
+                                        direction=position_to_process_copy.direction.name,
+                                        entry_price=position_to_process_copy.entry_price,
+                                        exit_price=exit_price,
+                                        trigger_price=getattr(
+                                            position_to_process_copy,
+                                            "trigger_price",
+                                            None,
+                                        ),
+                                        time_status_open=getattr(
+                                            position_to_process_copy,
+                                            "time_status_open",
+                                            None,
+                                        ),
+                                        entry_commission=getattr(
+                                            position_to_process_copy,
+                                            "entry_commission",
+                                            None,
+                                        ),
+                                        total_commission=getattr(
+                                            position_to_process_copy,
+                                            "total_commission",
+                                            None,
+                                        ),
+                                        execution_events=_evts,
+                                        signal_details=signal_specific_details,
+                                        strategy_cfg=strat_raw_cfg,
+                                        close_reason=reason,
+                                    )
+
                                     payload = {
                                         "symbol": position_to_process_copy.symbol,
                                         "direction": position_to_process_copy.direction.name,
@@ -12728,12 +15824,7 @@ class TradingController:
                                         "max_floating_profit": position_to_process_copy.max_floating_profit,
                                         "max_floating_loss": position_to_process_copy.max_floating_loss,
                                         "strategy_blocks": strategy_blocks,
-                                        "market_context": {
-                                            "session": _session_val,
-                                            "natr": _natr_val,
-                                            "adx": _adx_val,
-                                            "volume_ratio": _vol_ratio_val,
-                                        },
+                                        "market_context": _enriched_market_context,
                                         "exchange_id": exch_id,
                                         "market_type": market_type_norm,
                                         "broker_trade_id": position_to_process_copy.entry_client_order_id,
@@ -12742,33 +15833,36 @@ class TradingController:
                                         "trade_volume_usdt": trade_volume,
                                     }
 
-                                    # Calculate estimated rebate locally
-                                    fee_rate = 0.0005
-                                    rebate_rate = 0.60
-                                    if mining_config:
-                                        rebate_rates = mining_config.get(
-                                            "rebateRates", {}
-                                        )
-                                        rebate_rate = rebate_rates.get(lookup_key)
-                                        if rebate_rate is None:
-                                            rebate_rate = rebate_rates.get(
-                                                exch_id, 0.60
+                                    if not native_mining:
+                                        # Calculate estimated rebate locally
+                                        fee_rate = 0.0005
+                                        rebate_rate = 0.60
+                                        if mining_config:
+                                            rebate_rates = mining_config.get(
+                                                "rebateRates", {}
                                             )
+                                            rebate_rate = rebate_rates.get(lookup_key)
+                                            if rebate_rate is None:
+                                                rebate_rate = rebate_rates.get(
+                                                    exch_id, 0.60
+                                                )
 
-                                    est_rebate = trade_volume * fee_rate * rebate_rate
+                                        est_rebate = (
+                                            trade_volume * fee_rate * rebate_rate
+                                        )
 
-                                    # Update or create LocalUserMiningStats for this user
-                                    try:
-                                        await crud.update_user_mining_stats(
-                                            db,
-                                            self.user_id,
-                                            trade_volume,
-                                            est_rebate,
-                                        )
-                                    except Exception as e_stats:
-                                        logger.error(
-                                            f"[controller] Failed to save local user mining stats: {e_stats}"
-                                        )
+                                        # Update or create LocalUserMiningStats for this user
+                                        try:
+                                            await crud.update_user_mining_stats(
+                                                db,
+                                                self.user_id,
+                                                trade_volume,
+                                                est_rebate,
+                                            )
+                                        except Exception as e_stats:
+                                            logger.error(
+                                                f"[controller] Failed to save local user mining stats: {e_stats}"
+                                            )
 
                                     self.loop.create_task(
                                         self._dispatch_telemetry_to_hub(payload)
@@ -12868,6 +15962,13 @@ class TradingController:
             logger.warning(
                 f"{log_prefix} Position data was not available for post-lock processing for {symbol}."
             )
+
+        if native_tp:
+            owner, _ = self.trading_checkpoint
+            if await owner.is_quarantined():
+                await self._restore_flat_native_tp_if_proven()
+            else:
+                await self._save_runtime_state()
 
         # Publish state immediately after final exit + trades invalidation
         # (history/equity charts update only on close, not on ticks).
@@ -13133,7 +16234,12 @@ class TradingController:
             )
 
     async def _replace_stop_loss(
-        self, symbol: str, new_sl_price: float, market_type: Optional[str] = None
+        self,
+        symbol: str,
+        new_sl_price: float,
+        market_type: Optional[str] = None,
+        *,
+        native_be: Optional[bool] = None,
     ) -> bool:
         log_prefix = f"[_ReplaceSL:{symbol}:ToPrice={new_sl_price:.8f}]"
         logger.info(f"{log_prefix} --- ENTERING _replace_stop_loss ---")
@@ -13156,12 +16262,24 @@ class TradingController:
                 )
                 return False
 
+            if position.mode == "live" and self._native_trading_read_paused():
+                return False
             if position.sl_replacement_in_progress:
                 logger.info(
                     f"{log_prefix} SL replacement already in progress. Skipping concurrent call."
                 )
                 return True
 
+            managed = (
+                getattr(self, "trading_checkpoint", None) and position.mode == "live"
+            )
+            if managed and (
+                position.sl_placement_initiated
+                or position.managed_stop_fills.get(str(position.current_sl_order_id))
+                or not Decimal(str(new_sl_price)).is_finite()
+                or new_sl_price <= 0
+            ):
+                return False
             position.sl_replacement_in_progress = True
 
             entry_cid_for_log_at_replace = position.entry_client_order_id or symbol
@@ -13171,20 +16289,130 @@ class TradingController:
             old_sl_is_algo = (
                 position.is_sl_algo_order
             )  # Remembering the order type for cancellation
-
-            position.current_sl_price = new_sl_price
+            quantity_before = position.remaining_quantity
+            entry_before = position.entry_price
+            direction_before = position.direction
+            native_entry_before = position.managed_native_entry_price
+            if not managed:
+                position.current_sl_price = new_sl_price
             logger.debug(
                 f"{log_prefix} Updated position.current_sl_price to {new_sl_price:.8f}"
             )
 
-            position.current_sl_order_id = None
-            position.current_sl_client_order_id = None
-            position.sl_placement_initiated = False
-            position.is_sl_algo_order = False  # Resetting flag
+            if not managed:
+                position.current_sl_order_id = None
+                position.current_sl_client_order_id = None
+                position.sl_placement_initiated = False
+                position.is_sl_algo_order = False  # Resetting flag
 
             position_ref_for_new_sl = position
 
         try:
+            if managed:
+                from bot_module.trading_ownership import (
+                    BinanceCheckpointExchange,
+                    OwnedExecutor,
+                )
+
+                owner, _ = self.trading_checkpoint
+                executor = await self._get_executor_for_symbol(
+                    symbol, market_type=market_type
+                )
+                native = self._native_ladder_executor(executor)
+                try:
+                    signed_quantity = Decimal(str(quantity_before))
+                    if direction_before == SignalDirection.SHORT:
+                        signed_quantity = -signed_quantity
+                    exposure = (
+                        signed_quantity,
+                        Decimal(str(native_entry_before or entry_before)),
+                    )
+                    if (
+                        isinstance(executor, OwnedExecutor)
+                        and (
+                            native
+                            or isinstance(executor.evidence, BinanceCheckpointExchange)
+                        )
+                        and old_sl_is_algo
+                    ):
+                        tick = await self._get_market_info(
+                            symbol, "tick_size", market_type=market_type
+                        )
+                        rounding = ROUND_DOWN if signed_quantity > 0 else ROUND_UP
+                        rounded = (
+                            self._round_price(new_sl_price, tick, rounding)
+                            if tick
+                            else None
+                        )
+                        if not rounded:
+                            return False
+                        replace = (
+                            executor.replace_native_stop
+                            if native
+                            else executor.replace_binance_stop
+                        )
+                        replacement = await replace(
+                            symbol, old_sl_id_to_cancel, exposure, Decimal(str(rounded))
+                        )
+                        if replacement is None and native_be is None:
+                            return True
+                        async with symbol_lock:
+                            current = self._active_position_get(symbol, market_type)
+                            if (
+                                current is not position
+                                or current.status != "OPEN"
+                                or current.current_sl_order_id != old_sl_id_to_cancel
+                                or current.remaining_quantity != quantity_before
+                                or current.entry_price != entry_before
+                            ):
+                                raise RuntimeError(
+                                    "Position changed during managed stop replacement"
+                                )
+                            if replacement is not None:
+                                (
+                                    current.current_sl_order_id,
+                                    current.current_sl_client_order_id,
+                                ) = replacement
+                                current.current_sl_price = rounded
+                            if native and native_be is not None:
+                                current.is_stop_at_be = native_be
+                            current.sl_replacement_in_progress = False
+                        captured_at = datetime.now(timezone.utc)
+                        await owner.save_checkpoint(
+                            await self._capture_runtime_state(), captured_at
+                        )
+                        return True
+                    confirmed = await executor.signed_stop_price(
+                        symbol,
+                        old_sl_id_to_cancel,
+                        old_sl_is_algo,
+                        exposure,
+                    )
+                except asyncio.CancelledError:
+                    await asyncio.shield(owner.quarantine())
+                    raise
+                except Exception as exc:
+                    from bot_module.trading_ownership import NativeWritePaused
+
+                    if native and (
+                        isinstance(exc, NativeWritePaused)
+                        or self._pause_native_read_failure(executor, exc)
+                    ):
+                        return False  # The read/pre-wire gate did not send an order.
+                    await owner.quarantine()
+                    logger.exception(
+                        "%s Managed stop replacement requires reconciliation",
+                        log_prefix,
+                    )
+                    return False
+                if confirmed == Decimal(str(new_sl_price)):
+                    return True
+                # No approved atomic amend or dual-stop capability for these profiles.
+                logger.warning(
+                    "%s Existing exchange stop retained at %s", log_prefix, confirmed
+                )
+                return False
+
             if old_sl_id_to_cancel or old_sl_cid_to_cancel:
                 executor = await self._get_executor_for_symbol(
                     symbol, market_type=market_type
@@ -13331,6 +16559,42 @@ class TradingController:
 
         return place_success
 
+    async def _cancel_managed_take_profits(self, position, references):
+        owner, _ = self.trading_checkpoint
+        executor = self._executor_for_market_type(
+            self._market_type_for_position(position), mode="live"
+        )
+        try:
+            quantity = Decimal(str(position.remaining_quantity))
+            if position.direction == SignalDirection.SHORT:
+                quantity = -quantity
+            await executor.cancel_take_profits_for_replacement(
+                position.symbol,
+                references,
+                (
+                    quantity,
+                    Decimal(
+                        str(position.managed_native_entry_price or position.entry_price)
+                    ),
+                ),
+            )
+        except Exception as exc:
+            from bot_module.trading_ownership import NativeWritePaused
+
+            if self._native_ladder_executor(executor) and (
+                isinstance(exc, NativeWritePaused)
+                or self._pause_native_read_failure(executor, exc)
+            ):
+                return False
+            await owner.quarantine()
+            logger.warning(
+                "Managed take-profit replacement needs reconciliation for key %s (%s)",
+                self.api_key_id,
+                position.symbol,
+            )
+            return False
+        return True
+
     async def _replace_take_profit(
         self,
         symbol: str,
@@ -13370,6 +16634,8 @@ class TradingController:
                 )
                 return False
 
+            if position.mode == "live" and self._native_trading_read_paused():
+                return False
             entry_cid_for_log = position.entry_client_order_id or symbol
 
             # Collect information about old TP orders that need to be canceled
@@ -13462,6 +16728,15 @@ class TradingController:
                     )
                 ]
 
+            managed = (
+                getattr(self, "trading_checkpoint", None) and position.mode == "live"
+            )
+            if managed and old_tp_orders_to_cancel:
+                if not await self._cancel_managed_take_profits(
+                    position, old_tp_orders_to_cancel
+                ):
+                    return False
+                old_tp_orders_to_cancel.clear()
             position.partial_tp_orders = new_ptp_orders
             position.initial_take_profit = new_tp_price
             # Resetting initiation flags for new TP
@@ -13529,6 +16804,30 @@ class TradingController:
                 updated_pos = self._active_position_get(symbol, market_type)
                 if updated_pos and updated_pos.partial_tp_orders:
                     first_tp = updated_pos.partial_tp_orders[0]
+                    executor = self._executor_for_market_type(
+                        self._market_type_for_position(updated_pos),
+                        mode=updated_pos.mode,
+                    )
+                    if updated_pos.mode == "live" and self._native_testnet_executor(
+                        executor
+                    ):
+                        targets = updated_pos.partial_tp_orders
+                        if (
+                            updated_pos is not position_ref_for_new_tp
+                            or not all(
+                                tp.order_id
+                                and tp.native_orig_quantity
+                                and tp.native_limit_price
+                                for tp in targets
+                            )
+                            or sum(Decimal(tp.native_orig_quantity) for tp in targets)
+                            != Decimal(str(updated_pos.remaining_quantity))
+                        ):
+                            logger.warning(
+                                "%s Native TP coverage is not fully acknowledged",
+                                log_prefix,
+                            )
+                            return False
                     if first_tp.order_id or first_tp.client_order_id:
                         logger.info(
                             f"{log_prefix} New TP order(s) placed successfully."
@@ -13954,6 +17253,15 @@ class TradingController:
                 return False
 
             # Check if SL has already been placed or is in the process of being placed (idempotency).
+            if (
+                getattr(self, "trading_canary", None)
+                and current_pos_in_db.mode == "live"
+                and (
+                    current_pos_in_db.sl_placement_initiated
+                    or current_pos_in_db.current_sl_order_id
+                )
+            ):
+                return True
             _sl_already_resting = False
             _paper_exec = self.executors.get("paper")
             if (
@@ -14344,6 +17652,14 @@ class TradingController:
                 if pos_on_except and pos_on_except.sl_placement_initiated:
                     pos_on_except.sl_placement_initiated = False
 
+            if getattr(self, "trading_checkpoint", None):
+                from bot_module.trading_ownership import TradingWriteBlocked
+
+                if isinstance(e, (TimeoutError, TradingWriteBlocked)):
+                    owner, _ = self.trading_checkpoint
+                    await owner.quarantine()
+                    return False
+
             # NOTIFICATION
             if self.telegram_notifier:
                 self.loop.create_task(
@@ -14699,6 +18015,8 @@ class TradingController:
                 )
                 return
 
+            if current_pos_in_db.mode == "live" and self._native_trading_read_paused():
+                return
             if current_pos_in_db.remaining_quantity <= 0:  # Checking remaining quantity
                 logger.warning(
                     f"{log_prefix} Pos {entry_client_order_id_for_log}: Rem. qty zero or less ({current_pos_in_db.remaining_quantity:.8f}). Cannot place PTP."
@@ -14851,6 +18169,10 @@ class TradingController:
                     ] = False
             return
 
+        native_testnet_tp = (
+            position_obj_ref.mode == "live" and self._native_testnet_executor(executor)
+        )
+
         # 2. Forming order parameters
         symbol_lock_params_ptp = self._get_lock_for_position(
             symbol_to_use, position_market_type
@@ -14859,6 +18181,13 @@ class TradingController:
             pos_for_virtual_check = self._active_position_get(
                 symbol_to_use, position_market_type
             )
+            if native_testnet_tp and (
+                pos_for_virtual_check is not current_pos_in_db
+                or pos_for_virtual_check.status != "OPEN"
+                or pos_for_virtual_check.entry_client_order_id
+                != position_obj_ref.entry_client_order_id
+            ):
+                return  # Do not attach an old strategy target to a new native entry.
             if pos_for_virtual_check and self._position_has_exchange_spot_sl_lock(
                 pos_for_virtual_check, executor
             ):
@@ -14916,7 +18245,24 @@ class TradingController:
         )
 
         tp_resp = None
+        native_price = native_qty = None
         try:
+            if native_testnet_tp:
+                # Use the native signing geometry, not a generic fixed-eight
+                # format or the unrounded strategy target.
+                market = (await executor.public.catalog()).resolve(symbol_to_use)
+                native_price = (
+                    market.price_ticks(
+                        str(rounded_target_price),
+                        buy=close_side == "BUY",
+                    )
+                    * market.tick
+                )
+                native_qty = market.size_lots(str(quantity_to_close)) * market.lot
+                tp_params_to_send.update(
+                    price=format(native_price, "f"),
+                    quantity=format(native_qty, "f"),
+                )
             # 4. Use the obtained executor to send the order
             tp_resp = await executor.place_order(
                 symbol=symbol_to_use,
@@ -14960,6 +18306,31 @@ class TradingController:
             )
             return
 
+        native_terms = {}
+        if native_testnet_tp and tp_resp and not tp_resp.get("error"):
+            from bot_module.exchanges.native.position_lifecycle import (
+                native_resting_tp_terms,
+            )
+
+            try:
+                native_terms = native_resting_tp_terms(
+                    tp_resp,
+                    symbol=symbol_to_use,
+                    client_id=new_tp_client_id,
+                    side=close_side,
+                    price=native_price,
+                    quantity=native_qty,
+                )
+            except ValueError:
+                # A purported ack with an inconsistent identity/shape must
+                # not be adopted or blindly re-sent. Keep pending evidence.
+                logger.warning(
+                    "%s Inconsistent native TP acknowledgement; waiting for reconciliation",
+                    log_prefix,
+                )
+                return
+
+        native_ack_attached = False
         symbol_lock_after_tp_resp = self._get_lock_for_position(
             symbol_to_use, position_market_type
         )
@@ -14986,6 +18357,13 @@ class TradingController:
                             origClientOrderId=new_tp_client_id,
                         )
                     )
+                return
+
+            if native_testnet_tp and pos_in_lock_after_place is not current_pos_in_db:
+                logger.warning(
+                    "%s Native TP acknowledgement belongs to an earlier position",
+                    log_prefix,
+                )
                 return
 
             ptp_info_to_update: Optional[PartialTpOrderInfo] = None
@@ -15021,18 +18399,31 @@ class TradingController:
                     ptp_info_to_update.order_id = order_id_resp
                     ptp_info_to_update.client_order_id = client_id_resp
                     ptp_info_to_update.status = "PENDING"
+                    if native_terms:
+                        ptp_info_to_update.native_limit_price = native_terms[
+                            "native_limit_price"
+                        ]
+                        ptp_info_to_update.native_orig_quantity = native_terms[
+                            "native_orig_quantity"
+                        ]
+                        ptp_info_to_update.quantity = float(native_qty)
+                        native_ack_attached = True
                 elif (
                     is_this_final_tp_not_in_list
                 ):  # This is the final TP that was not part of the list
                     new_final_tp_entry = PartialTpOrderInfo(
-                        target_price=target_price,  # Use the original (not rounded) target price for the object
+                        target_price=target_price,  # Keep the original strategy target.
                         orig_fraction=orig_fraction,
-                        quantity=quantity_to_close,
+                        quantity=float(native_qty)
+                        if native_terms
+                        else quantity_to_close,
                         order_id=order_id_resp,
                         client_order_id=client_id_resp,
                         status="PENDING",
+                        **native_terms,
                     )
                     pos_in_lock_after_place.partial_tp_orders.append(new_final_tp_entry)
+                    native_ack_attached = bool(native_terms)
                     created_new_ptp_for_final_tp_in_lock = True
                     logger.info(
                         f"{log_prefix} Pos {entry_client_order_id_for_log}: Added final LIMIT TP as new entry to partial_tp_orders."
@@ -15111,6 +18502,9 @@ class TradingController:
                 logger.debug(
                     f"{log_prefix} Pos {entry_client_order_id_for_log}: partial_tp_orders list re-sorted after adding final LIMIT TP."
                 )
+
+        if native_ack_attached:
+            await self._save_runtime_state()
 
     async def _cancel_all_exit_orders(
         self,
@@ -15631,6 +19025,7 @@ class TradingController:
         commission: Optional[float] = None,
         commission_asset: Optional[str] = None,
         timestamp: Optional[datetime] = None,
+        native_fill_ref: Optional[str] = None,
     ) -> None:
         try:
             price_value = float(price) if price is not None else 0.0
@@ -15653,7 +19048,18 @@ class TradingController:
             "commission_asset": commission_asset,
         }
 
+        if native_fill_ref is not None:
+            # Native reconciliation already proves the incremental execution
+            # against the saved cumulative fill journal. Equal-price and
+            # equal-size deltas may be distinct executions of this order.
+            # Older checkpoints may lack this metadata; their applied
+            # cumulative quantity still prevents replay in recover_entries.
+            event["native_fill_ref"] = native_fill_ref
         for existing in position.execution_events:
+            if native_fill_ref is not None:
+                if existing.get("native_fill_ref") == native_fill_ref:
+                    return
+                continue
             if (
                 existing.get("type") == event["type"]
                 and existing.get("execution_type") == event["execution_type"]
@@ -15883,7 +19289,7 @@ class TradingController:
                 .replace("_spot", "")
                 .replace("_linear", "")
             )
-            api_key = getattr(stream_executor, "api_key", None)
+            api_key = self.api_key_id
             if not api_key:
                 continue  # registry cannot share keyless streams; boot opens directly
             key = (clean_exchange, api_key)
@@ -15976,13 +19382,14 @@ class TradingController:
             if self._private_stream_policy(clean_exchange) != "stream":
                 ok_any = True  # poller path covers this key
                 continue
-            if private_stream_registry.is_stream_running(clean_exchange, api_key):
-                self._private_stream_keys.add((clean_exchange, api_key))
+            running = private_stream_registry.is_stream_running(clean_exchange, api_key)
+            if running and (clean_exchange, api_key) in self._private_stream_keys:
                 ok_any = True
                 continue
-            if now - last_attempt < 60:
-                continue
-            self._private_stream_last_open_attempt = now
+            if not running:
+                if now - last_attempt < 60:
+                    continue
+                self._private_stream_last_open_attempt = now
 
             def _open(router_cb, _ex=stream_executor):
                 return _ex.start_user_data_stream(router_cb)
@@ -15991,6 +19398,7 @@ class TradingController:
                 if hasattr(_ex, "stop_user_data_stream"):
                     await _ex.stop_user_data_stream()
 
+            self._private_stream_keys.add((clean_exchange, api_key))
             ok = await private_stream_registry.ensure_stream(
                 clean_exchange,
                 api_key,
@@ -16002,8 +19410,6 @@ class TradingController:
                 label=f"u{self.user_id}/k{self.api_key_id}",
                 heat=heat,
             )
-            if ok:
-                self._private_stream_keys.add((clean_exchange, api_key))
             ok_any = ok_any or ok
         return ok_any
 
@@ -16116,7 +19522,9 @@ class TradingController:
         except Exception as e:
             logger.debug(f"History watchdog tick failed: {e}")
 
-    def _known_pending_live_orders(self) -> List[Tuple[Any, str, str, str]]:
+    def _known_pending_live_orders(
+        self, *, reconcile_exits=False
+    ) -> List[Tuple[Any, str, str, str]]:
         """(executor, symbol, exchange_order_id, client_order_id) still pending.
 
         Covers PENDING_ENTRY entries plus unfilled SL/TP legs of live positions.
@@ -16137,7 +19545,10 @@ class TradingController:
                 if not symbol:
                     continue
                 refs: List[Tuple[Any, str]] = []
-                if getattr(pos, "status", None) == "PENDING_ENTRY":
+                if (
+                    getattr(pos, "status", None) == "PENDING_ENTRY"
+                    and not reconcile_exits
+                ):
                     refs.append(
                         (
                             getattr(pos, "entry_order_id", None),
@@ -16227,7 +19638,7 @@ class TradingController:
         except Exception as e:
             logger.debug(f"[StreamlessPoll] tick failed: {e}")
 
-    async def _streamless_poll_once(self) -> int:
+    async def _streamless_poll_once(self, *, reconcile_exits=False) -> int:
         """Poll missing live orders via REST and feed fills into the WS path.
 
         Covers: poll-only exchanges (WEEX), gaps while a shared loop (re)opens,
@@ -16237,7 +19648,11 @@ class TradingController:
         """
         delivered = 0
         try:
-            pending = self._known_pending_live_orders()
+            pending = (
+                self._known_pending_live_orders(reconcile_exits=True)
+                if reconcile_exits
+                else self._known_pending_live_orders()
+            )
             if not pending:
                 return 0
             by_executor: Dict[int, Tuple[Any, List[Tuple[str, str, str]]]] = {}
@@ -16245,14 +19660,19 @@ class TradingController:
                 bucket = by_executor.setdefault(id(executor), (executor, []))
                 bucket[1].append((symbol, exch_id, cid))
             for _eid, (executor, refs) in by_executor.items():
+                if self._native_trading_read_paused(executor):
+                    continue
                 try:
                     open_orders = await executor.get_open_orders()
                 except Exception as e:
+                    self._pause_native_read_failure(executor, e)
                     logger.debug(f"[StreamlessPoll] open orders failed: {e}")
                     continue
                 try:
                     algo_orders = await executor.get_open_algo_orders()
-                except Exception:
+                except Exception as exc:
+                    if self._pause_native_read_failure(executor, exc):
+                        continue
                     algo_orders = []
                 open_cids = set()
                 for o in list(open_orders or []) + list(algo_orders or []):
@@ -16262,9 +19682,16 @@ class TradingController:
                             if v:
                                 open_cids.add(str(v))
                 for symbol, exch_id, cid in refs:
-                    if cid and cid in open_cids:
+                    if not reconcile_exits and cid and cid in open_cids:
                         continue  # still pending on exchange
-                    event = await executor.fetch_order_event(symbol, exch_id)
+                    if self._native_trading_read_paused(executor):
+                        break
+                    try:
+                        event = await executor.fetch_order_event(symbol, exch_id)
+                    except Exception as exc:
+                        if self._pause_native_read_failure(executor, exc):
+                            break
+                        raise
                     if not event:
                         continue
                     status = ""
@@ -16275,6 +19702,14 @@ class TradingController:
                     )
                     if isinstance(inner, dict):
                         status = str(inner.get("X", "")).upper()
+                    if reconcile_exits and (
+                        status != "PARTIALLY_FILLED"
+                        or str(inner.get("i")) != exch_id
+                        or inner.get("s") != symbol
+                    ):
+                        # Recovery may reconcile partial exposure before a full two-read
+                        # checkpoint check. Terminal events can schedule exchange writes.
+                        continue
                     if status in (
                         "FILLED",
                         "PARTIALLY_FILLED",
@@ -16287,13 +19722,107 @@ class TradingController:
                             f"cid={cid or exch_id}."
                         )
                         try:
-                            await self._handle_order_update(event)
+                            task = await self._handle_order_update(event)
+                            if reconcile_exits and isinstance(task, asyncio.Task):
+                                await task
                             delivered += 1
                         except Exception as e:
                             logger.debug(f"[StreamlessPoll] delivery failed: {e}")
         except Exception as e:
             logger.debug(f"[StreamlessPoll] tick failed: {e}")
         return delivered
+
+    async def _handle_managed_stop_execution(
+        self,
+        position,
+        event,
+        status,
+        order_id,
+        client_id,
+        quantity,
+        average,
+        latest,
+        commission,
+        asset,
+        pnl,
+        linked,
+    ):
+        """Apply proven stop executions while the caller holds the symbol lock."""
+        from bot_module.trading_ownership import TradingWriteBlocked, managed_exit_delta
+
+        owner, _ = self.trading_checkpoint
+        symbol = position.symbol
+        ref = str(position.current_sl_order_id or "")
+        market_type = self._market_type_for_position(position)
+        side = "SELL" if position.direction == SignalDirection.LONG else "BUY"
+        try:
+            previous = position.managed_stop_fills.get(ref)
+            if (
+                not ref
+                or (ref != str(order_id) and not linked)
+                or (previous and previous.get("execution_ref", ref) != str(order_id))
+                or event["S"].upper() != side
+            ):
+                raise TradingWriteBlocked(
+                    "Stop execution does not match the recorded order"
+                )
+            executor = self._executor_for_market_type(market_type, mode="live")
+            update = await managed_exit_delta(
+                executor,
+                symbol,
+                str(order_id),
+                side,
+                previous,
+                quantity,
+                average,
+                latest,
+                status == "FILLED",
+                commission,
+                asset,
+                pnl,
+                exact_trade=str(event.get("t", -1)) not in {"-1", "", "None"},
+            )
+            if update is None:
+                return
+            remainder = Decimal(str(position.remaining_quantity)) - Decimal(
+                str(update.quantity)
+            )
+            if remainder < 0 or (status == "FILLED") != (remainder == 0):
+                raise TradingWriteBlocked("Stop execution leaves unexpected exposure")
+        except TradingWriteBlocked:
+            await owner.quarantine()
+            logger.warning(
+                "Managed stop execution needs reconciliation for key %s (%s)",
+                self.api_key_id,
+                symbol,
+            )
+            return
+
+        position.managed_stop_fills[ref] = {
+            **update.checkpoint,
+            "execution_ref": str(order_id),
+        }
+        if status == "PARTIALLY_FILLED":
+            position.remaining_quantity = float(remainder)
+            position.accumulated_realized_pnl_from_exchange += update.pnl or 0.0
+            return
+        total_quantity = Decimal(update.checkpoint["quantity"])
+        return self.loop.create_task(
+            self._handle_final_exit(
+                symbol,
+                "STOP_LOSS_BE" if position.is_stop_at_be else "STOP_LOSS",
+                float(Decimal(update.checkpoint["value"]) / total_quantity),
+                float(Decimal(update.checkpoint["commission"])),
+                update.asset,
+                order_id,
+                client_id,
+                realized_pnl_from_exchange=update.pnl or 0.0,
+                exchange_pnl_available=update.checkpoint["exchange_pnl"],
+                market_type=market_type,
+                closed_quantity=float(total_quantity),
+            ),
+            name=f"HandleManagedStopExit_{symbol}_{ref}",
+        )
 
     async def _handle_order_update(self, data: Dict[str, Any]):
         raw_event_type = data.get("e")
@@ -16482,7 +20011,8 @@ class TradingController:
             if not all(
                 [
                     symbol,
-                    client_order_id,
+                    client_order_id
+                    or (is_futures_event and getattr(self, "trading_checkpoint", None)),
                     order_id != -1,
                     execution_type,
                     order_status,
@@ -16502,6 +20032,8 @@ class TradingController:
             return
 
         # Generating prefix for logs
+        if client_order_id is not None:
+            client_order_id = str(client_order_id)
         log_cid_short = client_order_id[:10] if client_order_id else str(order_id)
         log_prefix = f"[OrderUpdate:{symbol}:{log_cid_short}:{order_type_str}:{side}]"
 
@@ -16553,6 +20085,25 @@ class TradingController:
             )
 
             if is_entry_order_event:
+                native_executor = (
+                    self._executor_for_market_type(event_market_type, mode="live")
+                    if position.mode == "live"
+                    and getattr(self, "trading_checkpoint", None)
+                    else None
+                )
+                if self._native_ladder_executor(native_executor):
+                    if order_status in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}:
+                        return self.loop.create_task(
+                            self._confirm_market_entry_short_poll(
+                                symbol,
+                                position.entry_order_id,
+                                position.entry_client_order_id,
+                                event_market_type,
+                                delay=0,
+                            ),
+                            name=f"ConfirmNativeEntryEvent_{symbol}",
+                        )
+                    return
                 logger.info(
                     f"{log_prefix} Matches ENTRY order (PosStoredOrderID: {position.entry_order_id}, PosStoredCliID: {position.entry_client_order_id})."
                 )
@@ -16674,6 +20225,7 @@ class TradingController:
                 return  # Exit, as the event has been processed for the entry order
 
             # 2. Stop-Loss order processing
+            managed = getattr(self, "trading_checkpoint", None)
             is_sl_order_event = (
                 (
                     position.current_sl_order_id is not None
@@ -16684,11 +20236,83 @@ class TradingController:
                 )
                 or (client_order_id is not None and "x-sl-" in str(client_order_id))
             )
+            linked_stop_execution = False
+            if (
+                managed
+                and position.mode == "live"
+                and position.status == "OPEN"
+                and position.is_sl_algo_order
+                and position.current_sl_order_id
+                and str(order_id) != str(position.current_sl_order_id)
+                and not is_entry_side
+                and order_status in {"PARTIALLY_FILLED", "FILLED"}
+                and (
+                    is_sl_order_event
+                    or self._extract_order_tag(str(client_order_id or "")) is None
+                )
+                and all(
+                    str(ptp.order_id) != str(order_id)
+                    for ptp in position.partial_tp_orders
+                )
+            ):
+                _, evidence = managed
+                lookup = getattr(evidence, "stop_execution_ref", None)
+                if lookup:
+                    try:
+                        linked_stop_execution = await lookup(
+                            symbol, str(position.current_sl_order_id)
+                        ) == str(order_id)
+                    except Exception:
+                        logger.warning(
+                            "%s Could not verify the triggered stop order", log_prefix
+                        )
 
-            if is_sl_order_event:
+            if is_sl_order_event or linked_stop_execution:
                 logger.info(
                     f"{log_prefix} Matches SL order (PosSLOrderID: {position.current_sl_order_id}, PosSLCliID: {position.current_sl_client_order_id}). Event OrderID: {order_id}"
                 )
+
+                if managed and position.mode == "live" and position.status == "OPEN":
+                    if order_status == "NEW":
+                        return  # Managed placement records its durable reference in the write path.
+                    if order_status in {"CANCELED", "REJECTED", "EXPIRED"}:
+                        if position.sl_replacement_in_progress:
+                            # The replacement verifies termination and exposure independently.
+                            return
+                        matches_stop = (
+                            position.current_sl_order_id is not None
+                            and str(position.current_sl_order_id) == str(order_id)
+                        ) or (
+                            position.current_sl_client_order_id
+                            and position.current_sl_client_order_id == client_order_id
+                        )
+                        if not matches_stop and position.current_sl_order_id:
+                            # A delayed event for a previous stop cannot clear current protection.
+                            return
+                        owner, _ = managed
+                        await owner.quarantine()
+                        logger.warning(
+                            "%s Managed stop termination needs reconciliation",
+                            log_prefix,
+                        )
+                        return
+                    if order_status in {"PARTIALLY_FILLED", "FILLED"}:
+                        return await self._handle_managed_stop_execution(
+                            position,
+                            order_data_payload,
+                            order_status,
+                            order_id,
+                            client_order_id or position.current_sl_client_order_id,
+                            quantity_filled_cumulative,
+                            avg_price_filled,
+                            last_filled_qty,
+                            commission,
+                            commission_asset,
+                            realized_pnl_from_exchange
+                            if exchange_pnl_available
+                            else None,
+                            linked_stop_execution,
+                        )
 
                 if order_status == "FILLED":
                     if position.status == "OPEN":
@@ -16896,12 +20520,30 @@ class TradingController:
             # 3. Partial Take-Profit order processing
             ptp_match_idx: Optional[int] = None
             ptp_info_object: Optional[PartialTpOrderInfo] = None
+            native_tp_executor = self._executor_for_market_type(
+                event_market_type, mode="live"
+            )
+            native_tp_event = bool(
+                position.mode == "live"
+                and self._native_ladder_executor(native_tp_executor)
+            )
             for idx, ptp_item in enumerate(position.partial_tp_orders):
                 if (
                     ptp_item.order_id is not None
                     and str(ptp_item.order_id) == str(order_id)
-                ) or self._client_order_ids_match(
-                    ptp_item.client_order_id, client_order_id
+                ) or (
+                    (
+                        ptp_item.order_id is None
+                        and self._native_tp_client_matches(
+                            native_tp_executor,
+                            ptp_item.client_order_id,
+                            client_order_id,
+                        )
+                    )
+                    if native_tp_event
+                    else self._client_order_ids_match(
+                        ptp_item.client_order_id, client_order_id
+                    )
                 ):
                     ptp_match_idx = idx
                     ptp_info_object = ptp_item
@@ -16915,6 +20557,62 @@ class TradingController:
                 )
 
                 current_status_of_this_ptp_in_pos = ptp_info_object.status
+                managed = getattr(self, "trading_checkpoint", None) or getattr(
+                    self, "trading_canary", None
+                )
+                if (
+                    managed
+                    and position.mode == "live"
+                    and (
+                        order_status in {"FILLED", "PARTIALLY_FILLED"}
+                        or (
+                            order_status in {"CANCELED", "EXPIRED", "REJECTED"}
+                            and quantity_filled_cumulative
+                        )
+                    )
+                ):
+                    if (
+                        is_entry_side
+                        or not Decimal(str(quantity_filled_cumulative)).is_finite()
+                        or quantity_filled_cumulative <= 0
+                    ):
+                        owner, _ = managed
+                        await owner.quarantine()
+                        return
+                    cumulative_price = avg_price_filled
+                    if (
+                        cumulative_price <= 0
+                        and quantity_filled_cumulative == last_filled_qty
+                    ):
+                        cumulative_price = last_filled_price
+                    return self.loop.create_task(
+                        self._handle_partial_tp_fill(
+                            symbol,
+                            ptp_match_idx,
+                            cumulative_price,
+                            commission,
+                            commission_asset,
+                            realized_pnl_from_exchange=realized_pnl_from_exchange,
+                            exchange_pnl_available=exchange_pnl_available,
+                            market_type=event_market_type,
+                            managed_fill=(
+                                str(order_id or ""),
+                                quantity_filled_cumulative,
+                                last_filled_qty,
+                                order_status,
+                            ),
+                            exact_execution=str(order_data_payload.get("t", -1))
+                            not in {"-1", "", "None"},
+                            expected_position=position,
+                            expected_tp_order_id=str(ptp_info_object.order_id)
+                            if native_tp_event and ptp_info_object.order_id is not None
+                            else None,
+                            native_order_event=dict(order_data_payload)
+                            if native_tp_event
+                            else None,
+                        ),
+                        name=f"HandleManagedTakeProfitFill_{symbol}_{order_id}",
+                    )
 
                 if order_status == "FILLED":
                     if current_status_of_this_ptp_in_pos == "FILLED":
@@ -16995,8 +20693,20 @@ class TradingController:
 
             # 3.5 Processing the Scaling order (Scale-In / DCA)
             cid_lower = (client_order_id or "").lower()
+            grid_order = None
+            if getattr(self, "trading_canary", None):
+                grid_order = next(
+                    (
+                        order
+                        for order in position.grid_pending_orders
+                        if order_id is not None
+                        and order.get("order_id") == str(order_id)
+                    ),
+                    None,
+                )
             is_scale_in_event = (
                 any(k in cid_lower for k in ("scalein", "scale-in", "dca", "grid"))
+                or grid_order is not None
                 or (
                     order_id is not None
                     and (
@@ -17019,6 +20729,36 @@ class TradingController:
                 )
             )
             if is_scale_in_event:
+                executor = (
+                    self._executor_for_market_type(
+                        event_market_type, mode=position.mode
+                    )
+                    if getattr(self, "trading_checkpoint", None)
+                    and position.mode == "live"
+                    else None
+                )
+                if self._native_ladder_executor(executor):
+                    if order_status in {
+                        "PARTIALLY_FILLED",
+                        "FILLED",
+                        "CANCELED",
+                        "EXPIRED",
+                        "REJECTED",
+                    }:
+                        # The private frame is a wake-up, not position or execution proof.
+                        return self.loop.create_task(
+                            self._recover_native_entries(
+                                executor, symbol, event_market_type
+                            ),
+                            name=f"ReconcileNativeEntry_{symbol}",
+                        )
+                    return
+                managed = (
+                    getattr(self, "trading_canary", None) and position.mode == "live"
+                )
+                terminal = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
+                if grid_order is not None and grid_order["status"] not in terminal:
+                    grid_order["status"] = order_status
                 logger.info(
                     f"{log_prefix} Matches SCALE-IN/DCA order (ClientOrderID: {client_order_id}, OrderID: {order_id})."
                 )
@@ -17038,16 +20778,48 @@ class TradingController:
                                 or client_order_id in dca_item.client_order_id
                             )
                         ):
-                            dca_item.status = order_status
-                            if order_status == "FILLED":
-                                dca_item.fill_price = (
-                                    avg_price_filled
-                                    if avg_price_filled > 0
-                                    else last_filled_price
+                            if not managed or dca_item.status not in terminal:
+                                dca_item.status = (
+                                    "PENDING"
+                                    if managed and order_status == "PARTIALLY_FILLED"
+                                    else order_status
                                 )
+                                if order_status == "FILLED":
+                                    dca_item.fill_price = (
+                                        avg_price_filled
+                                        if avg_price_filled > 0
+                                        else last_filled_price
+                                    )
                             break
 
-                if order_status == "FILLED":
+                if managed:
+                    if (
+                        order_id is not None
+                        and quantity_filled_cumulative > 0
+                        and order_status
+                        in {"FILLED", "PARTIALLY_FILLED", "CANCELED", "EXPIRED"}
+                    ):
+                        cumulative_price = avg_price_filled
+                        if (
+                            cumulative_price <= 0
+                            and quantity_filled_cumulative == last_filled_qty
+                        ):
+                            cumulative_price = last_filled_price
+                        self.loop.create_task(
+                            self._handle_scale_in_fill(
+                                symbol,
+                                cumulative_price,
+                                quantity_filled_cumulative,
+                                client_order_id,
+                                market_type=event_market_type,
+                                managed_fill=(
+                                    str(order_id),
+                                    order_status != "PARTIALLY_FILLED",
+                                ),
+                            ),
+                            name=f"HandleManagedScaleInFill_{symbol}_{order_id}",
+                        )
+                elif order_status == "FILLED":
                     fill_price = (
                         avg_price_filled if avg_price_filled > 0 else last_filled_price
                     )
@@ -17251,6 +21023,28 @@ class TradingController:
                     is_opposing_trade = (
                         side == "SELL" and position.direction == SignalDirection.LONG
                     ) or (side == "BUY" and position.direction == SignalDirection.SHORT)
+
+                    if (
+                        is_opposing_trade
+                        and position.mode == "live"
+                        and getattr(self, "trading_checkpoint", None)
+                    ):
+                        native_executor = self._executor_for_market_type(
+                            event_market_type, mode="live"
+                        )
+                        if getattr(
+                            native_executor, "exchange_id", None
+                        ) == "risex" and self._native_ladder_executor(native_executor):
+                            # RISEx emits a numeric wire client ID and can publish a
+                            # fill before the owned close call returns its order ID.
+                            # Never label it manual from side and quantity alone.
+                            self.loop.create_task(
+                                self._reconcile_native_position_exit(
+                                    native_executor, symbol, event_market_type
+                                ),
+                                name=f"ReconcileRISExExit_{symbol}_{order_id}",
+                            )
+                            return
 
                     # We assume it closes the entire position if the quantity matches the remaining one with a small tolerance
                     # quantity_filled_cumulative here is the filled quantity for THIS unknown order
@@ -17642,6 +21436,86 @@ class TradingController:
         except Exception as e:
             logger.warning(f"Hedge command publish failed: {e}")
 
+    async def _record_managed_hedge_close(self, position, reason):
+        from bot_module import hedge_mirror as hm
+        from bot_module.managed_hedge import record_close, sibling_entry
+
+        details = position.signal_details or {}
+        group = details.get("hedge_group_id")
+        target = details.get("hedge_sibling_api_key_id")
+        if (
+            not group
+            or not target
+            or (
+                "HEDGE_" not in str(reason).upper()
+                and details.get("hedge_exit_policy")
+                not in {
+                    hm.HEDGE_EXIT_RACE_FINAL_MARKET,
+                    hm.HEDGE_EXIT_SPREAD_PROFIT,
+                    hm.HEDGE_EXIT_SPREAD_CONVERGENCE,
+                }
+            )
+        ):
+            return
+        owner, _ = self.trading_checkpoint
+        target_entry = details.get("managed_hedge_sibling_entry")
+        if not target_entry:
+            _, proven = await sibling_entry(owner, position, str(group), int(target))
+            target_entry = proven.entry_id if proven else None
+        request = await record_close(
+            owner,
+            position,
+            int(target),
+            str(group),
+            f"HEDGE_DELIVERY:{str(group)[:8]}",
+            target_entry,
+        )
+        if not target_entry:
+            logger.critical(
+                "Managed hedge close %s requires explicit sibling entry verification",
+                request,
+            )
+
+    async def _replay_managed_hedge_closes(self):
+        from bot_module.managed_hedge import (
+            acknowledge_close,
+            pending_closes,
+            targets_position,
+        )
+
+        owner, evidence = self.trading_checkpoint
+        for row in await pending_closes(owner):
+            payload = row.payload
+            if not payload.get("target_entry"):
+                continue
+            symbol, market = payload["symbol"], payload["market"]
+            position = self._active_position_get(symbol, market)
+            exposures, orders = await evidence.obligations()
+            if symbol not in exposures and not any(ref[0] == symbol for ref in orders):
+                await acknowledge_close(owner, row.request_id)
+            elif targets_position(payload, position) and symbol in exposures:
+                amount = Decimal(str(position.remaining_quantity))
+                if position.direction == SignalDirection.SHORT:
+                    amount = -amount
+                if exposures[symbol] != (amount, Decimal(str(position.entry_price))):
+                    logger.error(
+                        "Managed hedge close %s needs position reconciliation",
+                        row.request_id,
+                    )
+                    continue
+                await self.close_position(
+                    symbol,
+                    reason=payload["reason"],
+                    market_type=market,
+                    expected_entry_id=payload["target_entry"],
+                    close_request_id=row.request_id,
+                )
+            else:
+                logger.error(
+                    "Managed hedge close %s cannot be matched to exchange exposure",
+                    row.request_id,
+                )
+
     @staticmethod
     def _hedge_position_side(direction: Any) -> int:
         """+1 for LONG, -1 for SHORT, 0 when unknown (SignalDirection-safe)."""
@@ -17884,6 +21758,8 @@ class TradingController:
             )
         except (TypeError, ValueError):
             sibling_id = None
+        if getattr(self, "trading_checkpoint", None) and position.mode == "live":
+            await self._record_managed_hedge_close(position, "HEDGE_SPREAD")
         self.loop.create_task(
             self.close_position(
                 symbol,
@@ -17892,7 +21768,9 @@ class TradingController:
             ),
             name=f"HedgeSpreadClose_{symbol}",
         )
-        if sibling_id is not None:
+        if sibling_id is not None and not (
+            getattr(self, "trading_checkpoint", None) and position.mode == "live"
+        ):
             cmd = hm.build_hedge_race_close_command(
                 user_id=getattr(position, "user_id", None) or self.user_id,
                 api_key_id=sibling_id,
@@ -18249,6 +22127,11 @@ class TradingController:
         except Exception:
             return
 
+        managed = bool(
+            getattr(self, "trading_checkpoint", None) and position.mode == "live"
+        )
+        if managed:
+            await self._record_managed_hedge_close(position, "HEDGE_CONVERGENCE")
         self.loop.create_task(
             self.close_position(
                 symbol,
@@ -18266,7 +22149,7 @@ class TradingController:
             )
         except (TypeError, ValueError):
             sibling_id = None
-        if sibling_id is not None:
+        if sibling_id is not None and not managed:
             cmd = hm.build_hedge_race_close_command(
                 user_id=getattr(position, "user_id", None) or self.user_id,
                 api_key_id=sibling_id,
@@ -18370,8 +22253,6 @@ class TradingController:
         from bot_module import hedge_mirror as hm
         from bot_module.hedge_mirror import HEDGE_EXIT_SPREAD_CONVERGENCE
 
-        if self.redis_client is None:
-            return
         details = getattr(position, "signal_details", None)
         if not isinstance(details, dict):
             return
@@ -18379,12 +22260,21 @@ class TradingController:
         leg = details.get("hedge_leg")
         if not group_id or leg not in ("A", "B"):
             return
+        managed = bool(
+            getattr(self, "trading_checkpoint", None) and position.mode == "live"
+        )
+        if managed:
+            from bot_module.managed_hedge import record_entry
+
+            await record_entry(self.trading_checkpoint[0], position, str(group_id))
+        if self.redis_client is None:
+            return
         hedge_cfg = await self._hedge_sync_config_for_position(position)
         is_convergence = (
             str(details.get("hedge_exit_policy") or "").upper()
             == HEDGE_EXIT_SPREAD_CONVERGENCE
         )
-        if hedge_cfg is None and not is_convergence:
+        if hedge_cfg is None and not is_convergence and not managed:
             return
         try:
             qty = float(position.initial_quantity)
@@ -18398,6 +22288,7 @@ class TradingController:
             "ts": time.time(),
             "leg": leg,
             "api_key_id": getattr(position, "api_key_id", None),
+            "entry_id": position.entry_client_order_id if managed else None,
         }
         if is_convergence:
             try:
@@ -18439,6 +22330,11 @@ class TradingController:
             f"[HedgeSync:{symbol}] {why} Closing both legs (group={group_id})."
         )
         reason = f"{hm.HEDGE_SYNC_FAIL_REASON_PREFIX}:{str(group_id)[:8]}"
+        managed = bool(
+            getattr(self, "trading_checkpoint", None) and position.mode == "live"
+        )
+        if managed:
+            await self._record_managed_hedge_close(position, reason)
         self.loop.create_task(
             self.close_position(
                 symbol,
@@ -18447,6 +22343,8 @@ class TradingController:
             ),
             name=f"HedgeSyncClose_{symbol}",
         )
+        if managed:
+            return
         try:
             sibling_id = int(sibling_key_id)
         except (TypeError, ValueError):
@@ -18470,7 +22368,9 @@ class TradingController:
         """Post-fill check: sibling entry must exist, be fresh and match qty."""
         from bot_module import hedge_mirror as hm
 
-        if self.redis_client is None:
+        if self.redis_client is None or (
+            getattr(self, "trading_checkpoint", None) and position.mode == "live"
+        ):
             return
         details = getattr(position, "signal_details", None)
         if not isinstance(details, dict):
@@ -18537,6 +22437,18 @@ class TradingController:
         )
         self._hedge_paired_positions.add(pair_key)
 
+    def _remember_managed_hedge_pair(self, position, details, sibling):
+        if (
+            sibling.get("entry_id")
+            and sibling.get("api_key_id") is not None
+            and str(sibling["api_key_id"])
+            == str(details.get("hedge_sibling_api_key_id"))
+        ):
+            position.signal_details = {
+                **details,
+                "managed_hedge_sibling_entry": sibling["entry_id"],
+            }
+
     async def _check_hedge_entry_sync(self) -> None:
         """Watchdog: close a lone SYNC leg whose sibling never entered.
 
@@ -18546,7 +22458,8 @@ class TradingController:
         """
         from bot_module import hedge_mirror as hm
 
-        if self.redis_client is None:
+        managed = getattr(self, "trading_checkpoint", None)
+        if self.redis_client is None and not managed:
             return
         try:
             async with self._positions_dict_lock:
@@ -18566,6 +22479,10 @@ class TradingController:
                 details = getattr(position, "signal_details", None)
                 if not isinstance(details, dict):
                     continue
+                if getattr(self, "trading_checkpoint", None) and details.get(
+                    "managed_hedge_sibling_entry"
+                ):
+                    continue
                 group_id = details.get("hedge_group_id")
                 leg = details.get("hedge_leg")
                 sib_leg = hm.sibling_leg(leg)
@@ -18580,6 +22497,39 @@ class TradingController:
                 try:
                     my_entry_ts = float(position.entry_time or 0.0)
                 except (TypeError, ValueError):
+                    continue
+                if managed and position.mode == "live":
+                    from bot_module.managed_hedge import sibling_entry
+
+                    registered, sibling = await sibling_entry(
+                        managed[0],
+                        position,
+                        str(group_id),
+                        details.get("hedge_sibling_api_key_id"),
+                        max(timeout, 60.0),
+                    )
+                    if not registered:
+                        continue
+                    if sibling and abs(
+                        sibling.quantity - Decimal(str(position.initial_quantity))
+                    ) <= Decimal("0.00000001"):
+                        self._remember_managed_hedge_pair(
+                            position,
+                            details,
+                            {
+                                "api_key_id": sibling.key_id,
+                                "entry_id": sibling.entry_id,
+                            },
+                        )
+                        continue
+                    if now - my_entry_ts >= timeout:
+                        await self._close_hedge_pair_for_sync_fail(
+                            symbol=position.symbol,
+                            group_id=str(group_id),
+                            sibling_key_id=details.get("hedge_sibling_api_key_id"),
+                            position=position,
+                            why="Managed sibling entry could not be matched.",
+                        )
                     continue
                 paired = False
                 try:
@@ -18775,6 +22725,9 @@ class TradingController:
         symbol: str,
         reason: str = "MANUAL_CLOSE",
         market_type: Optional[str] = None,
+        *,
+        expected_entry_id: str | None = None,
+        close_request_id: str | None = None,
     ):
         """
         Reliably closes the position for the specified symbol.
@@ -18788,6 +22741,34 @@ class TradingController:
         logger.info(
             f"{log_prefix} === START OF RELIABLE CLOSURE PROCEDURE. Reason: {reason} ==="
         )
+
+        position = self._active_position_get(symbol, normalized_market_type)
+        if (
+            position
+            and position.mode == "live"
+            and getattr(self, "trading_checkpoint", None)
+        ):
+            if (
+                expected_entry_id
+                and position.entry_client_order_id != expected_entry_id
+            ):
+                return
+            native_market_type = self._market_type_for_position(position)
+            executor = self._executor_for_market_type(native_market_type, mode="live")
+            if self._native_ladder_executor(executor):
+                if self._native_trading_read_paused(executor):
+                    logger.warning(
+                        "%s Native account read outage; no close write submitted.",
+                        log_prefix,
+                    )
+                    return
+                await self._reconcile_native_position_exit(
+                    executor,
+                    symbol,
+                    native_market_type,
+                    manual_reason=reason,
+                )
+                return
 
         # Step 1: Set internal status and cancel related orders
         position_obj_snapshot = None
@@ -18803,6 +22784,11 @@ class TradingController:
                     logger.info(
                         f"{log_prefix} Position not found in active ones. Procedure completed."
                     )
+                    return
+                if (
+                    expected_entry_id
+                    and position.entry_client_order_id != expected_entry_id
+                ):
                     return
 
                 if position.status == "CLOSED":
@@ -19384,7 +23370,7 @@ class TradingController:
                 "reduceOnly": True
                 if getattr(executor, "supports_positions", False)
                 else None,
-                "newClientOrderId": f"x-close-{uuid.uuid4().hex[:12]}",
+                "newClientOrderId": f"x-close-{close_request_id[:24] if close_request_id else uuid.uuid4().hex[:12]}",
                 "entry_client_order_id": position.entry_client_order_id
                 if position
                 else None,
@@ -19560,6 +23546,22 @@ class TradingController:
                     continue
 
                 order_age = now - current_pos.entry_time
+
+            checkpoint = getattr(self, "trading_checkpoint", None)
+            if checkpoint and position_ref.mode == "live":
+                venue_executor = self._executor_for_market_type(
+                    position_ref.market_type, mode="live"
+                )
+                if self._native_ladder_executor(venue_executor):
+                    await self._confirm_market_entry_short_poll(
+                        position_ref.symbol,
+                        position_ref.entry_order_id,
+                        position_ref.entry_client_order_id,
+                        position_ref.market_type,
+                        attempts=1,
+                        delay=0,
+                    )
+                    continue  # The legacy timer deletes unconfirmed exposure; native never does.
 
             # 1. Check by maximum lifetime
             if order_age > config.LIMIT_ORDER_MAX_LIFETIME_SECONDS:
@@ -20080,7 +24082,13 @@ class TradingController:
                         f"[controller] Failed to read server identity file {s_path}: {e}"
                     )
 
-        # Save a local copy for the Trades & Telemetry tab in the Local UI
+        # Save a local copy for the Trades & Telemetry tab in the Local UI.
+        from bot_module.exchanges.native.mining_scope import is_native_mining_exchange
+
+        native_report = is_native_mining_exchange(payload.get("exchange_id"))
+        owner_context = (
+            {"native_worker": (self.user_id, self.api_key_id)} if native_report else {}
+        )
         created_report_id = None
         try:
             async with self._owned_session() as db:
@@ -20088,13 +24096,15 @@ class TradingController:
                     db,
                     payload=payload,
                     attribution_node_uuid=attribution_node_uuid,
+                    **owner_context,
                 )
                 if created_report:
                     created_report_id = created_report.id
         except Exception as e:
             logger.error(f"[controller] Failed to save local telemetry report: {e}")
 
-        if os.getenv("IS_CENTRAL_HUB", "false").lower() == "true":
+        if native_report or os.getenv("IS_CENTRAL_HUB", "false").lower() == "true":
+            # Native observations remain on the managed Hub; no outbound claim.
             # On the central hub, telemetry is saved directly in DB and needs no outbound HTTP post.
             return
 

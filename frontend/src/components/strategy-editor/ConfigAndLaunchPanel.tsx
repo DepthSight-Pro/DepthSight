@@ -70,7 +70,7 @@ import {
 	useUpdateStrategyConfig,
 } from "@/lib/api";
 import { hasProPlanAccess } from "@/lib/strategyRestrictions";
-import { normalizeExchangeKey } from "@/lib/exchanges";
+import { normalizeFundingExchange } from "@/services/liveMarks/fundingNative";
 import { cn } from "@/lib/utils";
 // State, API & Types
 import { useStrategyEditorStore } from "@/stores/strategyEditorStore";
@@ -293,12 +293,8 @@ export const ConfigAndLaunchPanel = memo(
 					: null,
 			[activeApiKeys, effectiveLegBId],
 		);
-		const fundingLegAExchange = legAKey
-			? (normalizeExchangeKey(legAKey.exchange) ?? null)
-			: null;
-		const fundingLegBExchange = hedgeLegBKey
-			? (normalizeExchangeKey(hedgeLegBKey.exchange) ?? null)
-			: null;
+		const fundingLegAExchange = normalizeFundingExchange(legAKey?.exchange);
+		const fundingLegBExchange = normalizeFundingExchange(hedgeLegBKey?.exchange);
 
 		// Render-phase sync of selectedApiKeyId
 		const [prevActiveApiKeys, setPrevActiveApiKeys] = useState<ApiKey[]>([]);

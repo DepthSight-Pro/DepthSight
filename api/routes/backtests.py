@@ -214,9 +214,37 @@ async def run_backtest(
     concurrent_dep = check_concurrent_task_limit(
         "run_backtest"
     )  # Concurrent limit can remain global for backtests
-    await concurrent_dep(current_user, redis_client)
-
     usage_dep = check_usage_quota(quota_feature)
+
+    from api.cloud_compute import (
+        ComputeUnavailable,
+        cloud_backtest_enabled,
+        submit_backtest,
+    )
+
+    try:
+        if cloud_backtest_enabled(engine):
+            task_id = await submit_backtest(
+                db,
+                current_user,
+                redis_client,
+                backtest_request.model_dump(mode="json"),
+                priority,
+                engine=engine,
+                idempotency_key=request.headers.get("Idempotency-Key"),
+            )
+            return {"data": {"task_id": task_id, "status": "pending"}}
+    except ComputeUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not reserve a cloud backtest")
+        raise HTTPException(
+            status_code=503, detail="Cloud backtests are temporarily unavailable."
+        ) from None
+
+    await concurrent_dep(current_user, redis_client, db)
     await usage_dep(current_user, redis_client)
 
     try:

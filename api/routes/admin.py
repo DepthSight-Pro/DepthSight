@@ -1,10 +1,12 @@
+import asyncio
 import logging
 import json
 from pathlib import Path
 from typing import Optional, List, Literal
 from datetime import timedelta, datetime, date
+import os
 import pandas as pd
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
@@ -17,6 +19,7 @@ from ..dependencies import require_admin_role
 from ..fleet_capacity import (
     get_max_global_live_strategies,
     read_fleet_controllers,
+    read_fleet_resources,
     read_fleet_strategies,
 )
 from ..redis_client import get_redis_client
@@ -37,6 +40,102 @@ admin_router = APIRouter(
 @admin_router.get("/test-admin")
 async def test_admin_endpoint():
     return {"message": "Admin endpoint works!"}
+
+
+@admin_router.get("/cloud-compute")
+async def admin_cloud_compute(db: AsyncSession = Depends(get_db)):
+    from sqlalchemy import func
+
+    from api.cloud_billing import cached_billing
+    from api.cloud_compute import (
+        ComputeUnavailable,
+        Limits,
+        cloud_backtest_enabled,
+        budget_settings,
+        cloud_budget,
+        compute_costs,
+        trading_budget_usage,
+        uses_cloud_compute,
+        utc_now,
+    )
+
+    job = models.CloudComputeJob
+    try:
+        limits = Limits.from_env()
+        mode = "fargate" if uses_cloud_compute() else "local"
+        if mode == "fargate":
+            policy = await budget_settings(db, limits)
+            cap, infrastructure, obligations = (
+                policy["global_microusd"],
+                policy["infrastructure_microusd"],
+                policy["trading_reserve_microusd"],
+            )
+        else:
+            policy = None
+            cap, infrastructure, obligations = cloud_budget()
+    except ComputeUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    counts = await db.execute(select(job.state, func.count()).group_by(job.state))
+    now = utc_now()
+    spent, reserved = await compute_costs(db, now)
+    trading_spent, trading_reserved = await trading_budget_usage(db, now)
+    return {
+        "data": {
+            "mode": mode,
+            "cloud_backtest_engines": [
+                engine
+                for engine in ("vector", "kline")
+                if cloud_backtest_enabled(engine)
+            ],
+            "states": dict(counts.all()),
+            "monthly_microusd": policy["research_microusd"]
+            if policy
+            else limits.budget,
+            "budget_policy": policy,
+            "reserved_and_spent_microusd": spent + reserved,
+            "local_cost_control_microusd": {
+                "cap": cap,
+                "infrastructure_estimate": infrastructure,
+                "trading_obligations_reserve": obligations,
+                "compute_spent": spent,
+                "compute_reserved": reserved,
+                "trading_spent": trading_spent,
+                "trading_reserved": trading_reserved,
+            },
+            "provider_billing": await cached_billing(db, now)
+            if mode == "fargate"
+            else None,
+            "max_workers": limits.max_workers,
+            "max_pending": limits.max_pending,
+            "max_vcpu": limits.max_vcpu,
+            "max_memory_mib": limits.max_memory_mib,
+            "max_job_microusd": limits.max_job_cost,
+        }
+    }
+
+
+class CloudBudgetUpdate(BaseModel):
+    revision: int = Field(strict=True, ge=0)
+    global_microusd: int = Field(strict=True, ge=0, le=1_000_000_000)
+    research_microusd: int = Field(strict=True, ge=0, le=1_000_000_000)
+    trading_reserve_microusd: int = Field(strict=True, ge=0, le=1_000_000_000)
+
+
+@admin_router.put("/cloud-compute/budget")
+async def admin_change_cloud_budget(
+    values: CloudBudgetUpdate,
+    actor: models.User = Depends(require_admin_role),
+    db: AsyncSession = Depends(get_db),
+):
+    from api.cloud_compute import ComputeUnavailable, change_budget_settings
+
+    try:
+        updated = await change_budget_settings(db, values.model_dump(), actor.id)
+        await db.commit()
+    except ComputeUnavailable as exc:
+        await db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"data": updated}
 
 
 @admin_router.get("/users", response_model=schemas.PaginatedUsers)
@@ -110,6 +209,26 @@ async def get_dashboard_stats(
     stats.fleet_shards_reporting = shards_reporting
     stats.fleet_strategy_cap = get_max_global_live_strategies()
     return stats
+
+
+@admin_router.get("/trading-fleet/resources")
+async def trading_fleet_resources(
+    redis_client: redis.Redis = Depends(get_redis_client),
+):
+    import os
+    import time
+
+    from api.fleet_capacity import fleet_capacity_preview
+
+    samples = await read_fleet_resources(redis_client)
+    try:
+        target = int(os.getenv("HUB_TRADING_STRATEGIES_PER_HOST", "0"))
+    except ValueError:
+        target = 0
+    return {
+        "data": samples,
+        "capacity_preview": fleet_capacity_preview(samples, time.time(), target),
+    }
 
 
 @admin_router.put("/users/{user_id}", response_model=schemas.User)
@@ -647,11 +766,115 @@ class CatchUpRequest(BaseModel):
     delete_aggtrades: bool = True
 
 
+def _uses_cloud_pipeline():
+    from api.cloud_compute import ComputeUnavailable, uses_cloud_compute
+
+    try:
+        return uses_cloud_compute()
+    except ComputeUnavailable as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+async def _start_cloud_pipeline(req, db, admin_user, *, catch_up=False, commit=True):
+    from datetime import timezone
+
+    from api.cloud_compute import ComputeUnavailable
+    from api.cloud_history_pipeline import archive_retry_state, queue_history_candidate
+    from infra.history_pipeline import (
+        MAX_CATCH_UP_SYMBOLS,
+        MAX_PIPELINE_SYMBOLS,
+        pipeline_request,
+        staging_bucket,
+    )
+
+    try:
+        staging_bucket()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        params = pipeline_request(
+            req.model_dump(),
+            datetime.now(timezone.utc).date(),
+            max_symbols=MAX_CATCH_UP_SYMBOLS if catch_up else MAX_PIPELINE_SYMBOLS,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if params["enrich_only"]:
+        from botocore.exceptions import BotoCoreError, ClientError
+        from infra.history_layout import active_history_version
+
+        try:
+            source_version = await asyncio.to_thread(active_history_version)
+        except (BotoCoreError, ClientError, KeyError, ValueError) as exc:
+            raise HTTPException(
+                503, "The active history version is unavailable."
+            ) from exc
+        if not source_version:
+            raise HTTPException(
+                status_code=503, detail="Configure the active history version first."
+            )
+        params["source_version"] = source_version
+    elif req.update_only or catch_up:
+        from datetime import date
+
+        from botocore.exceptions import BotoCoreError, ClientError
+        from infra.history_incremental import ALLOW_ARCHIVE_GAPS, plan_incremental
+
+        try:
+            window = (
+                {"first": date.fromisoformat(params["start_date"])} if catch_up else {}
+            )
+            auto_publish = catch_up and os.getenv("HUB_HISTORY_AUTO_PUBLISH") == "true"
+            if (
+                auto_publish
+                and os.getenv("HUB_PIPELINE_ISOLATED", "false").lower() == "true"
+            ):
+                params[ALLOW_ARCHIVE_GAPS] = True
+                window.update(await archive_retry_state(db, datetime.now(timezone.utc)))
+            params = await asyncio.to_thread(
+                plan_incremental,
+                params,
+                date.fromisoformat(params["end_date"]),
+                **window,
+            )
+        except (BotoCoreError, ClientError, KeyError, ValueError) as exc:
+            raise HTTPException(
+                status_code=503, detail="The approved history could not be inventoried."
+            ) from exc
+        if not params["missing_partitions"]:
+            deferred = len(params.get("deferred_partitions", []))
+            return {
+                "message": (
+                    "Available history is current; missing archives are waiting for retry."
+                    if deferred
+                    else "The approved history already covers the selected dates."
+                ),
+                "task_id": None,
+                "deferred_partitions_count": deferred,
+            }
+        if auto_publish:
+            params["auto_publish"] = True
+    try:
+        task_id = await queue_history_candidate(
+            db, admin_user.id, params, operator=True
+        )
+        if commit:
+            await db.commit()
+    except ComputeUnavailable as exc:
+        await db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return {"message": "Cloud pipeline queued.", "task_id": task_id}
+
+
 @admin_router.post("/data-pipeline/start")
 async def start_data_pipeline(
     req: PipelineStartRequest,
     redis_client: redis.Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
+    admin_user: models.User = Depends(require_admin_role),
 ):
+    if _uses_cloud_pipeline():
+        return await _start_cloud_pipeline(req, db, admin_user)
     task_id = await redis_client.get("depthsight:data-pipeline:task_id")
     status_val = await redis_client.get("depthsight:data-pipeline:status")
 
@@ -703,7 +926,68 @@ async def start_data_pipeline(
 @admin_router.get("/data-pipeline/status")
 async def get_data_pipeline_status(
     redis_client: redis.Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
+    if _uses_cloud_pipeline():
+        from api.cloud_compute import CLOSED
+        from infra.history_pipeline import TASK_NAME
+
+        job = models.CloudComputeJob
+        task = models.Task
+        row = (
+            await db.execute(
+                select(job, task)
+                .join(task, task.task_id == job.task_id)
+                .where(job.task_name == TASK_NAME)
+                .order_by(job.created_at.desc())
+                .limit(1)
+            )
+        ).first()
+        if row is None:
+            return {"is_running": False, "logs": "", "progress": 0, "current_task": ""}
+        job, task = row
+        running = job.state != CLOSED
+        progress = (
+            100
+            if task.status == "COMPLETED"
+            else (task.results or {}).get("progress", 0)
+        )
+        label = task.error_message or task.status
+        outcome = task.results or {}
+        publication = outcome.get("publication")
+        gaps = len(outcome.get("archive_gaps", {})) + outcome.get(
+            "deferred_partitions_count", 0
+        )
+        if publication == "pending":
+            label = "Publishing history catalogue"
+        elif publication == "active":
+            label = f"Active catalogue: {outcome['history_version']}"
+            if gaps:
+                label += f" ({gaps} scoped partitions still pending)"
+        elif publication == "deferred":
+            label = f"No new files published ({gaps} scoped partitions still pending)"
+        elif publication == "failed":
+            label = task.results["publication_error"]
+        if running and job.claimed_at and not job.cancel_requested:
+            try:
+                meta = await asyncio.to_thread(
+                    celery_app.backend.get_task_meta, task.task_id
+                )
+                if meta["status"] == "PROGRESS" and isinstance(meta["result"], dict):
+                    progress = meta["result"].get("progress", progress)
+                    label = meta["result"].get("message", label)
+            except Exception:
+                pass  # The durable task state is still available.
+        if running and job.cancel_requested:
+            label = "Cancelling"
+        return {
+            "is_running": running,
+            "logs": (task.results or {}).get("candidate", ""),
+            "progress": progress,
+            "current_task": label,
+            "task_id": task.task_id,
+            "result": task.results,
+        }
     task_id = await redis_client.get("depthsight:data-pipeline:task_id")
     status_val = await redis_client.get("depthsight:data-pipeline:status")
 
@@ -753,7 +1037,25 @@ async def get_data_pipeline_status(
 @admin_router.post("/data-pipeline/stop")
 async def stop_data_pipeline(
     redis_client: redis.Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
 ):
+    if _uses_cloud_pipeline():
+        from api.cloud_compute import CLOSED
+        from infra.history_pipeline import TASK_NAME
+
+        job = models.CloudComputeJob
+        active = await db.scalar(
+            select(job)
+            .where(job.task_name == TASK_NAME, job.state != CLOSED)
+            .order_by(job.created_at.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        if active is None:
+            raise HTTPException(status_code=400, detail="Pipeline is not running.")
+        active.cancel_requested = True
+        await db.commit()
+        return {"message": "Cloud pipeline cancellation requested."}
     task_id = await redis_client.get("depthsight:data-pipeline:task_id")
     status_val = await redis_client.get("depthsight:data-pipeline:status")
 
@@ -912,6 +1214,18 @@ async def get_data_pipeline_storage_info(
     force_refresh: bool = Query(False, description="Force disk rescan"),
     redis_client: redis.Redis = Depends(get_redis_client),
 ):
+    if _uses_cloud_pipeline():
+        import asyncio
+
+        from bot_module.cloud_history import cloud_history_catalog
+
+        try:
+            symbols = await asyncio.to_thread(cloud_history_catalog)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503, detail="Cloud history catalogue unavailable."
+            ) from exc
+        return {"data": {"symbols": symbols or []}, "symbols": symbols or []}
     from api.mcp.tools import get_storage_symbols_info
 
     symbols_data = await get_storage_symbols_info(
@@ -924,14 +1238,22 @@ async def get_data_pipeline_storage_info(
 async def catch_up_data_pipeline(
     req_params: CatchUpRequest,
     redis_client: redis.Redis = Depends(get_redis_client),
+    db: AsyncSession = Depends(get_db),
+    admin_user: models.User = Depends(require_admin_role),
 ):
-    info = await get_data_pipeline_storage_info()
+    return await catch_up_history(req_params, redis_client, db, admin_user)
+
+
+async def catch_up_history(
+    req_params, redis_client, db, admin_user, *, commit=True, daily=False
+):
+    info = await get_data_pipeline_storage_info(
+        force_refresh=False, redis_client=redis_client
+    )
 
     # We'll determine data types based on what's already there
     # or just use the full suite for symbols that have at least some data
-    target_symbols = [
-        s["symbol"] for s in info["symbols"] if s["klines_1m"] is not None
-    ]
+    target_symbols = [s["symbol"] for s in info["symbols"] if s.get("klines_1m")]
 
     if not target_symbols:
         raise HTTPException(
@@ -941,13 +1263,22 @@ async def catch_up_data_pipeline(
     # Find global min end_date to decide start point
     min_end_date = None
     for s in info["symbols"]:
-        if s["klines_1m"]:
-            ed = date.fromisoformat(s["klines_1m"]["end_date"])
+        if s.get("klines_1m"):
+            ed = date.fromisoformat(s["klines_1m"]["end_date"][:10])
             if min_end_date is None or ed < min_end_date:
                 min_end_date = ed
 
-    start_date = (min_end_date + timedelta(days=1)).isoformat()
-    end_date = (datetime.utcnow().date() - timedelta(days=1)).isoformat()
+    cloud = _uses_cloud_pipeline()
+    start = min_end_date + timedelta(days=1)
+    end = datetime.utcnow().date() - timedelta(days=1)
+    if cloud and os.getenv("HUB_HISTORY_AUTO_PUBLISH") == "true":
+        start = min(start, end - timedelta(days=13))
+        if daily and os.getenv("HUB_PIPELINE_ISOLATED", "false").lower() == "true":
+            # A stale catalogue frontier must not lock the daily scan in the past.
+            start = max(start, end - timedelta(days=30))
+        else:
+            end = min(end, start + timedelta(days=30))
+    start_date, end_date = start.isoformat(), end.isoformat()
 
     if start_date > end_date:
         return {"message": "Data is already up to date."}
@@ -960,7 +1291,13 @@ async def catch_up_data_pipeline(
         timeframes="1m,5m,15m,1h,4h,1d",
         delete_aggtrades=req_params.delete_aggtrades,
     )
-    return await start_data_pipeline(req, redis_client=redis_client)
+    if cloud:
+        return await _start_cloud_pipeline(
+            req, db, admin_user, catch_up=True, commit=commit
+        )
+    return await start_data_pipeline(
+        req, redis_client=redis_client, db=db, admin_user=admin_user
+    )
 
 
 # --- Plans Management Endpoints ---

@@ -1,6 +1,6 @@
 // pwa/sw.js
 
-const CACHE_NAME = "depthsight-cache-v9";
+const CACHE_NAME = "depthsight-cache-v10";
 const urlsToCache = [
 	"./",
 	"index.html",
@@ -17,6 +17,8 @@ const urlsToCache = [
 	"logos/gate.svg",
 	"logos/bingx.svg",
 	"logos/weex.svg",
+	"logos/risex.svg",
+	"logos/decibel.svg",
 ];
 
 // Install event: open cache and add app shell files

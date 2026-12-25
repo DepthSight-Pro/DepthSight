@@ -1,0 +1,3 @@
+# Opt-in only for the Decibel trading node; public data needs no Aptos SDK.
+aptos-sdk==0.13.2
+decibel-python-sdk==0.3.0

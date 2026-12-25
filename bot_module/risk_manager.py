@@ -820,9 +820,9 @@ class RiskManager:
                     quote_balance_data = balances.get("USDC")
                 elif quote_balance_data and balances.get("USDC"):
                     try:
-                        usdt_val = float(quote_balance_data.get("free", 0) or 0) + float(
-                            quote_balance_data.get("locked", 0) or 0
-                        )
+                        usdt_val = float(
+                            quote_balance_data.get("free", 0) or 0
+                        ) + float(quote_balance_data.get("locked", 0) or 0)
                         usdc_data = balances.get("USDC")
                         usdc_val = float(usdc_data.get("free", 0) or 0) + float(
                             usdc_data.get("locked", 0) or 0
@@ -1692,7 +1692,9 @@ class RiskManager:
                         "the signal instead of sizing it against a zero balance."
                     )
                     return False, None, 0.0, "PAPER_BALANCE_FETCH_FAILED"
-                quote_balance_data = paper_balances.get("USDT") or paper_balances.get("USDC")
+                quote_balance_data = paper_balances.get("USDT") or paper_balances.get(
+                    "USDC"
+                )
                 if not quote_balance_data:
                     logger.error(
                         f"{log_prefix} Paper wallet has no USDT/USDC entry for user "

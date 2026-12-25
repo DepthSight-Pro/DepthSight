@@ -1,14 +1,13 @@
 // src/components/settings/AddApiKeyModal.tsx
 
 import { zodResolver } from "@hookform/resolvers/zod";
+import { useQueryClient } from "@tanstack/react-query";
 import {
-	Calculator,
-	Flame,
+	AlertTriangle,
 	Key,
+	KeyRound,
 	Loader2,
-	Shield,
-	Sparkles,
-	Zap,
+	Wallet,
 } from "lucide-react";
 import React from "react";
 import { useForm, useWatch } from "react-hook-form";
@@ -16,6 +15,7 @@ import { useTranslation } from "react-i18next";
 import * as z from "zod";
 import { ExchangeBadge } from "@/components/layout/AccountSelector";
 import { useAuth } from "@/context/AuthContext";
+import { authScopedQueryKey } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
 import {
 	Dialog,
@@ -43,6 +43,16 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { AddApiKeyPayload } from "@/types/api";
+import {
+	BuilderFeeTierSelector,
+} from "./BuilderFeeTierSelector";
+import { apiClient } from "@/lib/apiClient";
+import ManualBuilderApproval from "./ManualBuilderApproval";
+import {approvalScope, manualFeeFields, type BuilderApproval, type FeeChoice} from "./nativeBuilderFee";
+import NativeWalletPanel, {
+	profileKey,
+	useNativeWalletStatus,
+} from "./NativeWalletPanel";
 
 interface FormValues {
 	name: string;
@@ -67,12 +77,16 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 	onAdd,
 	isLoading,
 }) => {
-	const { t } = useTranslation("settings");
+	const { t, i18n } = useTranslation("settings");
+	const tr = (en: string, ru: string) => (i18n.resolvedLanguage || i18n.language || "").startsWith("ru") ? ru : en;
 	const { user } = useAuth();
+	const queryClient = useQueryClient();
 	// Testnet keys can only be added by admins; regular users trade live only.
 	const isAdmin = user?.role === "admin";
 
-	const [simVolume, setSimVolume] = React.useState<number>(10000);
+	const [manualFee, setManualFee] = React.useState<FeeChoice>();
+	const [nativePending,setNativePending]=React.useState(false);
+	const [nativeMode, setNativeMode] = React.useState<"wallet" | "manual">("manual");
 
 	// We create the validation schema inside to use 't' for error messages
 	const validationSchema = React.useMemo(
@@ -173,6 +187,32 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 
 	const { handleSubmit, control, reset, setValue } = form;
 	const selectedExchange = useWatch({ control, name: "exchange" }) || "";
+	const native = useNativeWalletStatus(isOpen);
+	const selectedNativeVenue =
+		selectedExchange === "risex" || selectedExchange === "decibel"
+			? selectedExchange
+			: null;
+	const isNativeVenue = selectedNativeVenue !== null;
+	const isTestnetSelected = useWatch({ control, name: "isTestnet" });
+	const nativeProfile = native.data.profiles.find(
+		(profile) =>
+			profile.venue === selectedNativeVenue &&
+			profile.network === (isAdmin && isTestnetSelected ? "testnet" : "mainnet"),
+	);
+	const selectedNativeProfiles = native.data.profiles.filter(
+		(profile) => profile.venue === selectedNativeVenue,
+	);
+	const nativeTestnetAvailable = selectedNativeProfiles.some(
+		(profile) => profile.network === "testnet",
+	);
+	const showNativeWalletPanel = isNativeVenue && nativeMode === "wallet";
+	const selectedBindings = nativeProfile ? native.data.bindings.filter(b=>b.venue===nativeProfile.venue&&b.network===nativeProfile.network) : [];
+	const hasUnlinkedWallet = selectedBindings.some(b=>b.runtime_key_id==null);
+	const hasPendingReceipt = !!nativeProfile && native.data.pending_decibel_fee?.some(r=>r.venue===nativeProfile.venue&&r.network===nativeProfile.network);
+	const manualAccount = useWatch({control, name:"api_key"}) || "";
+	const manualScope = nativeProfile ? approvalScope(nativeProfile, manualAccount) : "";
+	const feeFields = nativeProfile ? manualFeeFields(nativeProfile, manualAccount, manualFee) : null;
+	React.useEffect(() => { setManualFee(undefined); }, [manualScope, nativeMode, isOpen]);
 	const needsExtraCredential =
 		selectedExchange.startsWith("bitget") ||
 		selectedExchange.startsWith("gateio") ||
@@ -180,19 +220,59 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 		selectedExchange.startsWith("weex");
 	const isGateioSelected = selectedExchange.startsWith("gateio");
 	const isHyperliquidSelected = selectedExchange === "hyperliquid";
-	const isTestnetSelected = useWatch({ control, name: "isTestnet" });
-	const selectedFeeRate = useWatch({ control, name: "builder_fee_rate" }) || "0.05%";
+	const selectedFeeRate =
+		useWatch({ control, name: "builder_fee_rate" }) || "0.05%";
+
+	React.useEffect(() => {
+		if (!isNativeVenue) return;
+		setNativeMode("manual");
+	}, [selectedExchange, isNativeVenue, isTestnetSelected]);
 
 	React.useEffect(() => {
 		if (selectedExchange === "weex" || !isAdmin) {
-			form.setValue("isTestnet", false);
+			setValue("isTestnet", false);
 		}
-	}, [selectedExchange, form, isAdmin]);
+	}, [selectedExchange, setValue, isAdmin]);
+
+	function selectVenue(next: string) {
+		const selectingNative = next === "risex" || next === "decibel";
+		if (!selectingNative && !isNativeVenue) return;
+		// Preserve the old Testnet-only installation behavior; dual-network
+		// deployments deliberately start new connections on Mainnet.
+		const nextProfiles = native.data.profiles.filter(p => p.venue === next);
+		setValue("isTestnet", isAdmin
+			&& nextProfiles.some(p => p.network === "testnet")
+			&& !nextProfiles.some(p => p.network === "mainnet"));
+		setValue("api_key", "");
+		setValue("api_secret", "");
+	}
 
 	const onSubmit = (values: FormValues) => {
+		if (showNativeWalletPanel) return;
+		if (isNativeVenue && selectedNativeVenue) {
+			const isProfileTestnet = isAdmin && values.isTestnet;
+			if (!nativeProfile || (values.isTestnet && !isAdmin)) return;
+			const fields = manualFeeFields(nativeProfile, values.api_key, manualFee);
+			if (!fields) return;
+			const payload: AddApiKeyPayload = {
+				name: values.name,
+				exchange: isProfileTestnet
+					? `${selectedNativeVenue}_testnet`
+					: selectedNativeVenue,
+				api_key: values.api_key.trim(),
+				api_secret: values.api_secret.trim(),
+				...fields,
+				builder_fee_rate: undefined,
+			};
+			onAdd(payload);
+			return;
+		}
+		if (values.exchange.includes(":")) return;
 		const effectiveIsTestnet = isAdmin ? values.isTestnet : false;
 		const isHl = values.exchange === "hyperliquid";
-		const effectiveFeeRate = isHl ? (values.builder_fee_rate || "0.05%") : undefined;
+		const effectiveFeeRate = isHl
+			? values.builder_fee_rate || "0.05%"
+			: undefined;
 		const payload: AddApiKeyPayload = {
 			name: values.name,
 			exchange: effectiveIsTestnet
@@ -217,60 +297,20 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 				builder_fee_rate: "0.05%",
 				isTestnet: false,
 			});
-			setSimVolume(10000);
+			setNativeMode("manual");
 		}
 	}, [isOpen, reset]);
 
-	const HL_TIERS = [
-		{
-			rate: "0.01%",
-			rateNum: 0.0001,
-			multiplier: "1x",
-			title: t("apiKeys.addModal.hyperliquidTier.lowCost.title"),
-			badge: t("apiKeys.addModal.hyperliquidTier.lowCost.badge"),
-			desc: t("apiKeys.addModal.hyperliquidTier.lowCost.desc"),
-			icon: Shield,
-			accentColor: "text-blue-400",
-			activeBg: "border-blue-500/50 bg-blue-500/10 shadow-[0_0_15px_-3px_rgba(59,130,246,0.3)]",
-		},
-		{
-			rate: "0.05%",
-			rateNum: 0.0005,
-			multiplier: "5x",
-			title: t("apiKeys.addModal.hyperliquidTier.standard.title"),
-			badge: t("apiKeys.addModal.hyperliquidTier.standard.badge"),
-			desc: t("apiKeys.addModal.hyperliquidTier.standard.desc"),
-			icon: Sparkles,
-			accentColor: "text-cyan",
-			activeBg: "border-cyan/60 bg-cyan/10 shadow-[0_0_18px_-3px_rgba(0,212,255,0.35)]",
-			isDefault: true,
-		},
-		{
-			rate: "0.10%",
-			rateNum: 0.0010,
-			multiplier: "10x",
-			title: t("apiKeys.addModal.hyperliquidTier.degen.title"),
-			badge: t("apiKeys.addModal.hyperliquidTier.degen.badge"),
-			desc: t("apiKeys.addModal.hyperliquidTier.degen.desc"),
-			icon: Flame,
-			accentColor: "text-amber-400",
-			activeBg: "border-amber-500/60 bg-amber-500/10 shadow-[0_0_18px_-3px_rgba(245,158,11,0.35)]",
-		},
-	];
-
-	const activeTier =
-		HL_TIERS.find((tier) => tier.rate === selectedFeeRate) || HL_TIERS[1];
-	const simulatedFee = simVolume * activeTier.rateNum;
-	const simulatedPoints = simulatedFee; // 1 USD rebate = 1 base mining point
+	const nativeManualIsTestnet = isAdmin && isTestnetSelected;
 
 	return (
 		<Dialog
 			open={isOpen}
 			onOpenChange={(open) => {
-				if (!open) onClose();
+				if (!open && !nativePending) onClose();
 			}}
 		>
-			<DialogContent className="sm:max-w-[520px] max-h-[92vh] overflow-y-auto pr-3 bg-obsidian/95 border border-white/10 text-white shadow-2xl backdrop-blur-2xl rounded-2xl p-6">
+			<DialogContent className="w-[calc(100%_-_1.5rem)] sm:max-w-[520px] max-h-[calc(100dvh_-_1.5rem)] overflow-y-auto overflow-x-hidden bg-obsidian/95 border border-white/10 text-white shadow-2xl backdrop-blur-2xl rounded-2xl p-4 sm:p-6">
 				{/* Ambient glow */}
 				<div className="pointer-events-none absolute -top-16 -right-16 h-48 w-48 rounded-full bg-cyan/15 blur-3xl" />
 				<div className="pointer-events-none absolute -bottom-16 -left-16 h-48 w-48 rounded-full bg-azure/10 blur-3xl" />
@@ -284,8 +324,8 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 					</DialogTitle>
 				</DialogHeader>
 				<Form {...form}>
-					<form onSubmit={handleSubmit(onSubmit)} className="space-y-4 py-2 relative z-10">
-						<FormField
+					<form onSubmit={handleSubmit(onSubmit)} className="min-w-0 space-y-2.5 py-1 relative z-10">
+						{!showNativeWalletPanel && <FormField
 							control={control}
 							name="name"
 							render={({ field }) => (
@@ -304,7 +344,7 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 									<FormMessage className="text-xs text-rose-400" />
 								</FormItem>
 							)}
-						/>
+						/>}
 						<FormField
 							control={control}
 							name="exchange"
@@ -314,7 +354,8 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 										{t("apiKeys.addModal.exchangeLabel")}
 									</FormLabel>
 									<Select
-										onValueChange={field.onChange}
+										disabled={nativePending}
+										onValueChange={(next) => { field.onChange(next); selectVenue(next); }}
 										defaultValue={field.value as string}
 										value={field.value as string}
 									>
@@ -362,6 +403,14 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 													<span className="font-medium">Hyperliquid</span>
 												</div>
 											</SelectItem>
+											{["risex", "decibel"].map((venue) => (
+												<SelectItem key={venue} value={venue} className="rounded-lg py-2 pl-9 pr-3 text-xs sm:text-sm text-white/90 focus:bg-white/[0.08] focus:text-white cursor-pointer transition-colors">
+													<div className="flex items-center gap-2.5">
+														<ExchangeBadge exchange={venue} size="sm" />
+														<span className="font-medium">{venue === "risex" ? "RISEx" : "Decibel"}</span>
+													</div>
+												</SelectItem>
+											))}
 											<SelectItem value="gateio" disabled className="rounded-lg py-2 pl-9 pr-3 text-xs sm:text-sm text-white/90 focus:bg-white/[0.08] focus:text-white cursor-pointer transition-colors opacity-50">
 												<div className="flex items-center gap-2.5">
 													<ExchangeBadge exchange="gateio" size="sm" />
@@ -380,245 +429,301 @@ export const AddApiKeyModal: React.FC<AddApiKeyModalProps> = ({
 								</FormItem>
 							)}
 						/>
-						{isAdmin && selectedExchange !== "weex" && (
-							<FormField
-								control={control}
-								name="isTestnet"
-								render={({ field }) => (
-									<FormItem className="flex flex-row items-center justify-between rounded-xl border border-white/10 bg-white/[0.02] p-3 shadow-sm">
-										<div className="space-y-0.5">
-											<FormLabel className="text-xs font-medium text-white/90">Testnet Mode</FormLabel>
-											<div className="text-[11px] text-white/40">
-												Use testnet environment for this account
-											</div>
-										</div>
-										<FormControl>
-											<Switch
-												checked={field.value as boolean}
-												onCheckedChange={field.onChange}
-											/>
-										</FormControl>
-									</FormItem>
-								)}
-							/>
-						)}
-						{isHyperliquidSelected && (
-							<div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-[11px] text-emerald-200/90 leading-relaxed">
-								<p className="font-semibold text-emerald-300 mb-1">
-									Hyperliquid API Agent Keys {isTestnetSelected ? "(Testnet)" : "(Mainnet)"}
-								</p>
-								Use your main <strong>Wallet Address</strong> and an <strong>Agent Private Key</strong> (generated on {isTestnetSelected ? "app.hyperliquid-testnet.xyz" : "app.hyperliquid.xyz"} under More → API). Agent keys can only place orders and cannot withdraw funds. Never input your primary wallet seed phrase or private key.
+						{isNativeVenue && isAdmin && nativeTestnetAvailable && (
+							<div className="flex items-center justify-between rounded-xl border border-white/10 p-3">
+								<label htmlFor="native-network" className="text-xs font-medium">
+									{t("apiKeys.nativeModes.network")}: {nativeManualIsTestnet ? "Testnet" : "Mainnet"}
+								</label>
+								<Switch
+									id="native-network"
+									aria-label={t("apiKeys.nativeModes.testnetMode")}
+									checked={nativeManualIsTestnet}
+									disabled={nativePending}
+									onCheckedChange={(checked) => {
+										setValue("isTestnet", checked);
+										setValue("api_key", "");
+										setValue("api_secret", "");
+									}}
+								/>
 							</div>
 						)}
-						<FormField
-							control={control}
-							name="api_key"
-							render={({ field }) => (
-								<FormItem>
-									<FormLabel className="text-xs font-medium text-white/80">
-										{isHyperliquidSelected
-											? "Wallet Address (0x...)"
-											: t("apiKeys.addModal.keyLabel")}
-									</FormLabel>
-									<FormControl>
-										<Input
-											placeholder={
-												isHyperliquidSelected
-													? "0x..."
-													: t("apiKeys.addModal.keyPlaceholder")
-											}
-											{...field}
-											value={field.value as string}
-											className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
-										/>
-									</FormControl>
-									<FormMessage className="text-xs text-rose-400" />
-								</FormItem>
-							)}
-						/>
-						<FormField
-							control={control}
-							name="api_secret"
-							render={({ field }) => (
-								<FormItem>
-									<FormLabel className="text-xs font-medium text-white/80">
-										{isHyperliquidSelected
-											? "Agent Private Key (0x...)"
-											: t("apiKeys.addModal.secretLabel")}
-									</FormLabel>
-									<FormControl>
-										<Input
-											type="password"
-											placeholder={
-												isHyperliquidSelected
-													? "0x..."
-													: t("apiKeys.addModal.secretPlaceholder")
-											}
-											{...field}
-											value={field.value as string}
-											className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
-										/>
-									</FormControl>
-									<FormMessage className="text-xs text-rose-400" />
-								</FormItem>
-							)}
-						/>
-						{isHyperliquidSelected && (
-							<div className="rounded-xl border border-white/10 bg-white/[0.02] p-3.5 space-y-3.5">
-								<div className="flex items-center justify-between">
-									<div className="flex items-center gap-2">
-										<Zap className="h-4 w-4 text-cyan" />
-										<span className="text-xs font-semibold text-white/90">
-											{t("apiKeys.addModal.hyperliquidTier.title")}
-										</span>
-									</div>
-									<span className="text-[10px] font-mono uppercase tracking-wider text-cyan bg-cyan/10 border border-cyan/30 px-2 py-0.5 rounded-full">
-										{activeTier.multiplier} Mining Speed
-									</span>
-								</div>
-								<p className="text-[11px] text-white/60 leading-normal">
-									{t("apiKeys.addModal.hyperliquidTier.subtitle")}
-								</p>
-
-								{/* Tier Selection Cards */}
-								<div className="grid grid-cols-3 gap-2">
-									{HL_TIERS.map((tier) => {
-										const isSelected = selectedFeeRate === tier.rate;
-										const IconComp = tier.icon;
-										return (
-											<button
-												key={tier.rate}
-												type="button"
-												onClick={() => setValue("builder_fee_rate", tier.rate)}
-												className={`flex flex-col items-center justify-between text-center p-2.5 rounded-xl border transition-all text-xs relative ${
-													isSelected
-														? tier.activeBg
-														: "border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.05] text-white/70"
-												}`}
-											>
-												<div className="flex items-center gap-1.5 mb-1.5">
-													<IconComp className={`h-3.5 w-3.5 ${tier.accentColor}`} />
-													<span className="font-bold text-white text-[11px]">
-														{tier.title}
-													</span>
-												</div>
-												<div className="text-sm font-extrabold text-white tracking-tight my-0.5">
-													{tier.rate}
-												</div>
-												<div className={`text-[10px] font-medium ${tier.accentColor} mb-1`}>
-													{tier.multiplier} Power
-												</div>
-												<span className="text-[9px] px-1.5 py-0.5 rounded-md bg-white/5 border border-white/10 text-white/60 line-clamp-1">
-													{tier.badge}
-												</span>
-											</button>
-										);
-									})}
-								</div>
-
-								{/* Interactive Simulation Strip */}
-								<div className="rounded-lg border border-white/5 bg-white/[0.02] p-2.5 space-y-2">
-									<div className="flex items-center justify-between text-[11px]">
-										<span className="text-white/60 flex items-center gap-1.5">
-											<Calculator className="h-3 w-3 text-white/40" />
-											{t("apiKeys.addModal.hyperliquidTier.calculator.volumeLabel")}
-										</span>
-										<div className="flex items-center gap-1.5">
-											{[5000, 10000, 50000].map((v) => (
-												<button
-													key={v}
-													type="button"
-													onClick={() => setSimVolume(v)}
-													className={`text-[10px] px-2 py-0.5 rounded font-mono transition-colors ${
-														simVolume === v
-															? "bg-cyan/20 border border-cyan/40 text-cyan font-bold"
-															: "bg-white/5 border border-white/10 text-white/50 hover:text-white"
-													}`}
-												>
-													${(v / 1000).toFixed(0)}k
-												</button>
-											))}
-										</div>
-									</div>
-
-									<div className="grid grid-cols-2 gap-2 pt-1 border-t border-white/5 text-[11px]">
-										<div>
-											<span className="text-white/50 block text-[10px]">
-												{t("apiKeys.addModal.hyperliquidTier.calculator.feePaidLabel")}
-											</span>
-											<span className="font-mono font-semibold text-white/90">
-												${simulatedFee.toFixed(2)} USDC
-											</span>
-										</div>
-										<div className="text-right">
-											<span className="text-white/50 block text-[10px]">
-												{t("apiKeys.addModal.hyperliquidTier.calculator.pointsEarnedLabel")}
-											</span>
-											<span className={`font-mono font-bold ${activeTier.accentColor}`}>
-												+{simulatedPoints.toFixed(2)} pts
-											</span>
-										</div>
-									</div>
-
-									<div className="text-[10px] text-white/40 italic pt-1 border-t border-white/5 flex items-center gap-1">
-										<Flame className="h-2.5 w-2.5 text-amber-400 shrink-0" />
-										<span>{t("apiKeys.addModal.hyperliquidTier.calculator.burnNotice")}</span>
-									</div>
-								</div>
-							</div>
+						{isNativeVenue && !nativeProfile && native.status !== "loading" && (
+							<p role="status" className="text-xs text-amber-200">
+								{t("apiKeys.nativeModes.networkUnavailable")}
+							</p>
 						)}
-						{needsExtraCredential && (
-							<FormField
-								control={control}
-								name="api_password"
-								render={({ field }) => (
-									<FormItem>
-										<FormLabel className="text-xs font-medium text-white/80">
-											{isGateioSelected
-												? "Gate.io UID"
-												: "Passphrase (Password)"}
-										</FormLabel>
-										<FormControl>
-											<Input
-												type="password"
-												placeholder={
-													isGateioSelected ? "Numeric UID" : "API Passphrase"
-												}
-												{...field}
-												value={field.value as string}
-												className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
-											/>
-										</FormControl>
-										<FormMessage className="text-xs text-rose-400" />
-									</FormItem>
-								)}
-							/>
+						{native.status === "error" && isNativeVenue && (
+							<p role="status" className="text-[11px] text-white/60">
+								{t("apiKeys.nativeWallet.loadFailed")}
+							</p>
 						)}
-						<DialogFooter className="pt-2 gap-2">
-							<DialogClose asChild>
-								<Button
+
+						{/* Segmented 2-mode switcher for RISEx / Decibel */}
+						{isNativeVenue && (
+							<div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] p-1">
+								<button
 									type="button"
-									variant="outline"
-									onClick={onClose}
-									disabled={isLoading}
-									className="rounded-xl border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white transition-colors"
+									disabled={nativePending}
+									onClick={() => setNativeMode("wallet")}
+									className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-medium transition-all ${
+										nativeMode === "wallet"
+											? "bg-cyan/15 border border-cyan/40 text-white shadow-[0_0_12px_-4px_rgba(0,212,255,0.45)]"
+											: "border border-transparent text-white/55 hover:text-white/85"
+									}`}
 								>
-									{t("apiKeys.addModal.cancelButton")}
-								</Button>
-							</DialogClose>
-							<Button
-								type="submit"
-								disabled={isLoading}
-								className="rounded-xl bg-gradient-to-r from-azure to-cyan text-white font-semibold shadow-[0_0_20px_-3px_rgba(0,212,255,0.6)] hover:shadow-[0_0_25px_-2px_rgba(0,212,255,0.8)] transition-all"
-							>
-								{isLoading ? (
-									<Loader2 className="mr-2 h-4 w-4 animate-spin" />
-								) : null}
-								{isLoading
-									? t("common:loading")
-									: t("apiKeys.addModal.addButton")}
-							</Button>
-						</DialogFooter>
+									<Wallet className="h-3.5 w-3.5 text-cyan shrink-0" />
+									<span className="truncate">{tr("Connect owner wallet","Подключить кошелёк")}</span>
+								</button>
+								<button
+									type="button"
+									disabled={nativePending}
+									onClick={() => setNativeMode("manual")}
+									className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-[11px] font-medium transition-all ${
+										nativeMode === "manual"
+											? "bg-amber-500/15 border border-amber-500/40 text-white shadow-[0_0_12px_-4px_rgba(245,158,11,0.35)]"
+											: "border border-transparent text-white/55 hover:text-white/85"
+									}`}
+								>
+									<KeyRound className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+									<span className="truncate">{tr("Existing API key","Готовый API-ключ")}</span>
+								</button>
+							</div>
+						)}
+
+						{isNativeVenue && !showNativeWalletPanel && (selectedBindings.length>0||hasPendingReceipt) && (
+							<div className="rounded-xl border border-cyan/30 bg-cyan/5 p-2 text-xs flex flex-wrap gap-2 items-center justify-between">
+								<span>{hasPendingReceipt ? tr("An earlier approval can be verified without signing again.","Можно проверить предыдущее подтверждение без новой подписи.") : hasUnlinkedWallet ? tr("A verified wallet has not yet been added as an API key.","Подтверждённый кошелёк ещё не добавлен как API-ключ.") : tr("Connected wallets","Подключённые кошельки")+" ("+selectedBindings.length+")"}</span>
+								<Button type="button" size="sm" variant="outline" onClick={()=>setNativeMode("wallet")}>{hasUnlinkedWallet||hasPendingReceipt ? tr("Complete connection","Завершить подключение") : tr("View connected wallets","Подключённые кошельки")}</Button>
+							</div>
+						)}
+						{showNativeWalletPanel ? (
+							nativeProfile ? (
+								<NativeWalletPanel
+									key={profileKey(nativeProfile)}
+									profile={nativeProfile}
+									allowTestnet={isAdmin}
+									userScope={user?.id!=null?String(user.id):""}
+									pendingDecibelFee={native.data.pending_decibel_fee}
+									bindings={native.data.bindings}
+									onSwitchToManualMode={() => setNativeMode("manual")}
+									onPendingChange={setNativePending}
+									onWorkerPrepared={() => { void queryClient.invalidateQueries({ queryKey: authScopedQueryKey("config") }); }}
+									onConnected={(binding) =>
+										native.setData((prior) => ({
+											...prior,
+											bindings: [
+												...prior.bindings.filter(
+													(item) => item.id !== binding.id,
+												),
+												binding,
+											],
+										}))
+									}
+								/>
+							) : (
+								<div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-[11px] text-amber-100/90 space-y-2 leading-relaxed">
+									<p className="font-semibold text-amber-300 flex items-center gap-1.5">
+										<AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+										<span>{t("apiKeys.nativeModes.walletDisabledTitle")}</span>
+									</p>
+									<p>{t("apiKeys.nativeModes.walletDisabledDesc")}</p>
+									<Button
+										type="button"
+										size="sm"
+										variant="outline"
+										onClick={() => setNativeMode("manual")}
+										className="rounded-lg border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20"
+									>
+										{t("apiKeys.nativeModes.openManualBtn")}
+									</Button>
+								</div>
+							)
+						) : (
+							<>
+								{isAdmin && selectedExchange !== "weex" && !isNativeVenue && (
+									<FormField
+										control={control}
+										name="isTestnet"
+										render={({ field }) => (
+											<FormItem className="flex flex-row items-center justify-between rounded-xl border border-white/10 bg-white/[0.02] p-3 shadow-sm">
+												<div className="space-y-0.5">
+													<FormLabel className="text-xs font-medium text-white/90">
+														Testnet Mode
+													</FormLabel>
+													<div className="text-[11px] text-white/40">
+														Use testnet environment for this account
+													</div>
+												</div>
+												<FormControl>
+													<Switch
+														checked={field.value as boolean}
+														onCheckedChange={field.onChange}
+													/>
+												</FormControl>
+											</FormItem>
+										)}
+									/>
+								)}
+								{isHyperliquidSelected && (
+									<div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-[11px] text-emerald-200/90 leading-relaxed">
+										<p className="font-semibold text-emerald-300 mb-1">
+											Hyperliquid API Agent Keys{" "}
+											{isTestnetSelected ? "(Testnet)" : "(Mainnet)"}
+										</p>
+										Use your main <strong>Wallet Address</strong> and an{" "}
+										<strong>Agent Private Key</strong> (generated on{" "}
+										{isTestnetSelected
+											? "app.hyperliquid-testnet.xyz"
+											: "app.hyperliquid.xyz"}{" "}
+										under More → API). Agent keys can only place orders and
+										cannot withdraw funds. Never input your primary wallet seed
+										phrase or private key.
+									</div>
+								)}
+								{isNativeVenue && (
+									<div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-100/90 leading-relaxed space-y-1.5">
+										<p className="font-semibold text-amber-300 flex items-center gap-1.5">
+											<AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+											<span>
+												{selectedNativeVenue === "risex" ? "RISEx" : "Decibel"}{" "}
+												{t("apiKeys.nativeModes.manualBannerTitle")}{" "}
+												{nativeManualIsTestnet ? "(Testnet)" : "(Mainnet)"}
+											</span>
+										</p>
+										<p>
+											{selectedNativeVenue === "risex"
+												? t("apiKeys.nativeModes.risexManualDesc")
+												: t("apiKeys.nativeModes.decibelManualDesc")}
+										</p>
+
+									</div>
+								)}
+								<FormField
+									control={control}
+									name="api_key"
+									render={({ field }) => (
+										<FormItem>
+											<FormLabel className="text-xs font-medium text-white/80">
+												{isHyperliquidSelected
+													? "Wallet Address (0x...)"
+													: selectedNativeVenue === "decibel"
+														? t("apiKeys.nativeModes.decibelAccountLabel")
+														: selectedNativeVenue === "risex"
+															? t("apiKeys.nativeModes.risexAccountLabel")
+															: t("apiKeys.addModal.keyLabel")}
+											</FormLabel>
+											<FormControl>
+												<Input
+													placeholder={
+														isHyperliquidSelected || isNativeVenue
+															? "0x..."
+															: t("apiKeys.addModal.keyPlaceholder")
+													}
+													{...field}
+													value={field.value as string}
+													className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
+												/>
+											</FormControl>
+											<FormMessage className="text-xs text-rose-400" />
+										</FormItem>
+									)}
+								/>
+								<FormField
+									control={control}
+									name="api_secret"
+									render={({ field }) => (
+										<FormItem>
+											<FormLabel className="text-xs font-medium text-white/80">
+												{isHyperliquidSelected
+													? "Agent Private Key (0x...)"
+													: isNativeVenue
+														? t("apiKeys.nativeModes.apiWalletSecretLabel")
+														: t("apiKeys.addModal.secretLabel")}
+											</FormLabel>
+											<FormControl>
+												<Input
+													type="password"
+													placeholder={
+														isHyperliquidSelected || isNativeVenue
+															? "0x..."
+															: t("apiKeys.addModal.secretPlaceholder")
+													}
+													{...field}
+													value={field.value as string}
+													className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
+												/>
+											</FormControl>
+											<FormMessage className="text-xs text-rose-400" />
+										</FormItem>
+									)}
+								/>
+								{isNativeVenue && nativeProfile && (
+									<ManualBuilderApproval key={manualScope} profile={nativeProfile} account={manualAccount}
+										onOwnerWallet={()=>setNativeMode("wallet")}
+										disabled={isLoading} tr={tr}
+										lookup={path => apiClient<BuilderApproval>("/config/native-wallets" + path, {cache:"no-store"})}
+										onChange={setManualFee} />
+								)}
+								{isHyperliquidSelected && (
+									<BuilderFeeTierSelector
+										selectedRate={selectedFeeRate}
+										onSelectRate={(rate) => setValue("builder_fee_rate", rate)}
+									/>
+								)}
+								{needsExtraCredential && (
+									<FormField
+										control={control}
+										name="api_password"
+										render={({ field }) => (
+											<FormItem>
+												<FormLabel className="text-xs font-medium text-white/80">
+													{isGateioSelected
+														? "Gate.io UID"
+														: "Passphrase (Password)"}
+												</FormLabel>
+												<FormControl>
+													<Input
+														type="password"
+														placeholder={
+															isGateioSelected ? "Numeric UID" : "API Passphrase"
+														}
+														{...field}
+														value={field.value as string}
+														className="rounded-xl bg-white/[0.04] border-white/10 text-white placeholder:text-white/30 focus:border-cyan/50 focus:ring-1 focus:ring-cyan/30 h-10 transition-colors font-mono text-xs"
+													/>
+												</FormControl>
+												<FormMessage className="text-xs text-rose-400" />
+											</FormItem>
+										)}
+									/>
+								)}
+								<DialogFooter className="pt-2 gap-2">
+									<DialogClose asChild>
+										<Button
+											type="button"
+											variant="outline"
+											onClick={onClose}
+											disabled={isLoading}
+											className="rounded-xl border-white/10 bg-white/[0.04] text-white/70 hover:bg-white/[0.08] hover:text-white transition-colors"
+										>
+											{t("apiKeys.addModal.cancelButton")}
+										</Button>
+									</DialogClose>
+									<Button
+										type="submit"
+										disabled={isLoading || (isNativeVenue && !feeFields)}
+										className="rounded-xl bg-gradient-to-r from-azure to-cyan text-white font-semibold shadow-[0_0_20px_-3px_rgba(0,212,255,0.6)] hover:shadow-[0_0_25px_-2px_rgba(0,212,255,0.8)] transition-all"
+									>
+										{isLoading ? (
+											<Loader2 className="mr-2 h-4 w-4 animate-spin" />
+										) : null}
+										{isLoading
+											? t("common:loading")
+											: t("apiKeys.addModal.addButton")}
+									</Button>
+								</DialogFooter>
+							</>
+						)}
 					</form>
 				</Form>
 			</DialogContent>

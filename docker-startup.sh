@@ -1,4 +1,8 @@
 #!/bin/bash
+if [[ "${RUN_STARTUP_MIGRATIONS:-true}" == "false" ]]; then
+    exec "$@"
+fi
+
 set -x
 if touch /app/data/startup.log 2>/dev/null; then
     exec > >(tee -a /app/data/startup.log) 2>&1

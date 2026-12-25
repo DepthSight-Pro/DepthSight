@@ -6,6 +6,7 @@
 	"close": "Закрыть",
 	"confirm": "Подтвердить",
 	"loading": "Загрузка...",
+	"cloudAiTaskUnavailable": "Результат AI-задачи {{id}} пока недоступен. Проверьте её статус перед повторной отправкой.",
 	"errorTitle": "Ошибка",
 	"successTitle": "Успешно",
 	"selectPlaceholder": "Выберите...",

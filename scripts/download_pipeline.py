@@ -9,7 +9,6 @@ from datetime import datetime, timedelta, date
 from pathlib import Path
 from typing import Optional
 import gc
-import shutil
 import os
 import sys
 
@@ -312,6 +311,8 @@ def download_and_process(
     archive_date: date,
     period: str,
     base_path: Optional[Path] = None,
+    *,
+    on_archive_404=None,
 ):
     date_str = (
         archive_date.strftime("%Y-%m")
@@ -446,12 +447,18 @@ def download_and_process(
                                 save_data(group_df, target_path)
     except requests.exceptions.HTTPError as e:
         if e.response.status_code == 404:
+            if on_archive_404 is not None:
+                on_archive_404(symbol, data_type, timeframe, archive_date)
             logging.warning(
                 f"Data not found (404) for {symbol} for {date_str}. Skipping."
             )
         else:
+            if on_archive_404 is not None:
+                raise
             logging.error(f"HTTP error downloading {full_url}: {e}")
     except Exception as e:
+        if on_archive_404 is not None:
+            raise
         logging.error(
             f"Failed to process data for {symbol} for {date_str}: {e}", exc_info=True
         )
@@ -996,14 +1003,32 @@ def run_enrichment_for_1m(
             day_mask = klines_df.index.date == current_day.date()
 
             # Slice the loaded month trades for the day (+ 5 mins buffer at start)
-            day_start = pd.to_datetime(
-                current_day.date() - timedelta(minutes=5)
-            ).tz_localize("UTC")
-            day_end = pd.to_datetime(
-                current_day.date() + timedelta(days=1)
-            ).tz_localize("UTC")
+            midnight = pd.Timestamp(current_day.date(), tz="UTC")
+            day_start = midnight - pd.Timedelta(minutes=5)
+            day_end = midnight + pd.Timedelta(days=1)
 
             agg_trades_day = month_trades_df.loc[day_start:day_end]
+            if day_start.month != month:
+                prior_path = get_target_path(
+                    symbol,
+                    "aggTrades",
+                    partition_date=day_start.date(),
+                    base_path=base_path,
+                )
+                if prior_path.is_file():
+                    try:
+                        prior = pd.read_parquet(
+                            prior_path,
+                            filters=[
+                                ("timestamp", ">=", day_start),
+                                ("timestamp", "<", midnight),
+                            ],
+                        )
+                        agg_trades_day = pd.concat([prior, agg_trades_day])
+                    except (OSError, ValueError):
+                        logging.warning(
+                            "Unable to read tape warmup for %s on %s", symbol, day_str
+                        )
 
             if agg_trades_day.empty:
                 logging.warning(
@@ -1056,14 +1081,19 @@ def run_enrichment_for_1m(
 
 
 def run_generation_for_1s(
-    symbol: str, start_date: date, end_date: date, base_path: Optional[Path] = None
+    symbol: str,
+    start_date: date,
+    end_date: date,
+    base_path: Optional[Path] = None,
+    *,
+    refresh_months: bool = False,
 ):
     print(f"--- GENERATION AND ENRICHMENT OF 1S KLINES for {symbol} ---")
     existing_months = get_existing_dates(symbol, "klines_1s", base_path=base_path)
     current_month_start = date(start_date.year, start_date.month, 1)
     while current_month_start <= end_date:
         month_key = current_month_start
-        if month_key in existing_months:
+        if not refresh_months and month_key in existing_months:
             print(
                 f"Second-by-second data for {month_key.strftime('%Y-%m')} already exists. Skipping."
             )
@@ -1107,7 +1137,10 @@ def run_generation_for_1s(
             symbol, "klines_1s", partition_date=month_key, base_path=base_path
         )
         print(f"Saving enriched 1s klines to {target_path}...")
-        _safe_save_parquet(final_month_df, target_path)
+        if refresh_months:
+            save_data(final_month_df, target_path)
+        else:
+            _safe_save_parquet(final_month_df, target_path)
         del month_trades_df, klines_1s_df, enriched_1s_df, final_month_df
         gc.collect()
         print_memory_usage(f"After memory cleanup for {month_key.strftime('%Y-%m')}")
@@ -1183,32 +1216,22 @@ def delete_aggtrades_for_range(
     )
     current_month_start = date(start_date.year, start_date.month, 1)
     while current_month_start <= end_date:
-        year, month = current_month_start.year, current_month_start.month
-
-        if base_path is None:
-            base_dir = (
-                Path(LOCAL_DATA_STORAGE_PATH)
-                / "binance"
-                / MARKET_TYPE
-                / symbol.upper()
-                / "aggTrade"
-            )
-        else:
-            base_dir = base_path / symbol.upper() / "aggTrade"
-
-        month_dir = base_dir / f"year={year}" / f"month={month}"
-        year_dir = base_dir / f"year={year}"
-
-        if month_dir.exists():
+        partition = get_target_path(
+            symbol, "aggTrades", partition_date=current_month_start, base_path=base_path
+        )
+        if partition.is_file():
             try:
-                shutil.rmtree(month_dir)
-                print(f"Successfully deleted folder: {month_dir}")
-                # Check if the year folder has become empty, and delete it if so
-                if year_dir.exists() and not os.listdir(year_dir):
-                    os.rmdir(year_dir)
-                    print(f"Deleted empty year folder: {year_dir}")
+                trades = pd.read_parquet(partition)
+                dates = trades.index.date
+                retained = trades[(dates < start_date) | (dates > end_date)]
+                if retained.empty:
+                    partition.unlink()
+                elif len(retained) < len(trades) and not _safe_save_parquet(
+                    retained, partition
+                ):
+                    logging.error("Could not save retained aggTrades in %s", partition)
             except Exception as e:
-                logging.error(f"Failed to delete folder {month_dir}: {e}")
+                logging.error(f"Failed to remove enriched dates from {partition}: {e}")
 
         # Move to the next month
         if current_month_start.month == 12:
@@ -1241,10 +1264,19 @@ def run_pipeline(
     enrich_only: bool = False,
     delete_aggtrades: bool = False,
     base_path: Optional[Path] = None,
+    daily_archives: bool = False,
+    *,
+    on_archive_404=None,
 ):
-    """
-    Programmatic entry point for starting load/enrichment pipeline.
-    """
+    """Programmatic entry point for starting load/enrichment pipeline."""
+    if on_archive_404 is not None and not daily_archives:
+        raise ValueError("Archive 404 tracking requires UTC daily archives")
+
+    def download(*args, **kwargs):
+        if on_archive_404 is not None:
+            kwargs["on_archive_404"] = on_archive_404
+        return download_and_process(*args, **kwargs)
+
     total_symbols = len(symbols)
     total_types = len(data_types)
     total_steps = total_symbols * total_types
@@ -1302,9 +1334,13 @@ def run_pipeline(
                         needs_daily_check = True
 
                         # Check if the entire month is already enriched and 1s data exists
-                        month_fully_processed = is_month_enriched(
-                            kline_path, month_start.year, month_start.month
-                        ) and (month_start in existing_months_1s)
+                        month_fully_processed = (
+                            not daily_archives
+                            and is_month_enriched(
+                                kline_path, month_start.year, month_start.month
+                            )
+                            and month_start in existing_months_1s
+                        )
 
                         if month_fully_processed:
                             print(
@@ -1313,7 +1349,9 @@ def run_pipeline(
                             needs_daily_check = False
                         else:
                             # Try to download monthly archive if month is fully passed
-                            if month_end < today - timedelta(days=1):
+                            if not daily_archives and month_end < today - timedelta(
+                                days=1
+                            ):
                                 has_any_data_for_month = any(
                                     d.year == month_start.year
                                     and d.month == month_start.month
@@ -1324,7 +1362,7 @@ def run_pipeline(
                                     print(
                                         f"Processing full passed month: {month_start.strftime('%Y-%m')}. Downloading monthly archive."
                                     )
-                                    download_and_process(
+                                    download(
                                         session,
                                         symbol,
                                         "aggTrades",
@@ -1361,7 +1399,7 @@ def run_pipeline(
                                         f"Skip aggTrades download: day {d_inner} is already enriched and 1s data exists."
                                     )
                                 elif d_inner not in existing_dates_agg:
-                                    download_and_process(
+                                    download(
                                         session,
                                         symbol,
                                         "aggTrades",
@@ -1384,7 +1422,7 @@ def run_pipeline(
                     current_date = start_date_obj
                     while current_date <= end_date_obj:
                         if current_date not in existing_dates:
-                            download_and_process(
+                            download(
                                 session,
                                 symbol,
                                 data_type,
@@ -1433,7 +1471,9 @@ def run_pipeline(
                                 needs_daily_check = True
 
                                 # Try to download monthly archive if month is fully passed
-                                if month_end < today - timedelta(days=1):
+                                if not daily_archives and month_end < today - timedelta(
+                                    days=1
+                                ):
                                     has_any_data_for_month = any(
                                         d.year == month_start.year
                                         and d.month == month_start.month
@@ -1444,7 +1484,7 @@ def run_pipeline(
                                         print(
                                             f"Processing full passed month: {month_start.strftime('%Y-%m')} for klines {timeframe}. Downloading monthly archive."
                                         )
-                                        download_and_process(
+                                        download(
                                             session,
                                             symbol,
                                             "klines",
@@ -1471,7 +1511,7 @@ def run_pipeline(
                                     d_inner = start_loop
                                     while d_inner <= end_loop:
                                         if d_inner not in existing_dates:
-                                            download_and_process(
+                                            download(
                                                 session,
                                                 symbol,
                                                 "klines",
@@ -1498,7 +1538,7 @@ def run_pipeline(
                             current_date = start_date_obj
                             while current_date <= end_date_obj:
                                 if current_date not in existing_dates:
-                                    download_and_process(
+                                    download(
                                         session,
                                         symbol,
                                         data_type,
@@ -1534,7 +1574,11 @@ def run_pipeline(
 
             # Generate 1-second candles
             run_generation_for_1s(
-                symbol, start_date_obj, end_date_obj, base_path=base_path
+                symbol,
+                start_date_obj,
+                end_date_obj,
+                base_path=base_path,
+                **({"refresh_months": True} if daily_archives else {}),
             )
 
             # Delete aggTrades if flag is specified

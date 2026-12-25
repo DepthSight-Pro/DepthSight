@@ -1,5 +1,10 @@
 {
 	"pageTitle": "Strategy Discovery Lab",
+	"evaluation": {
+		"completed": "Completed backtest",
+		"pending": "Awaiting backtest",
+		"unavailable": "Backtest unavailable"
+	},
 	"launchForm": {
 		"title": "Launch New Genetic Search",
 		"description": "Configure and start a new run to discover trading strategies.",

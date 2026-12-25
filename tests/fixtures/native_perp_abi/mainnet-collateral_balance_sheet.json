@@ -1,0 +1,166 @@
+{
+  "source": "https://fullnode.mainnet.aptoslabs.com/v1/accounts/0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06/module/collateral_balance_sheet",
+  "network": "mainnet",
+  "chain_id": 1,
+  "ledger_version": "8550263621",
+  "bytecode_sha256": "70ad35b9945ac08c5552fe28129f25cbb672a6127ba99ac5f6392682112687cc",
+  "module": "collateral_balance_sheet",
+  "package": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06",
+  "structs": [
+    {
+      "name": "CollateralBalanceChangeEvent",
+      "is_native": false,
+      "is_event": true,
+      "is_enum": true,
+      "abilities": [
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "V1",
+          "fields": [
+            {
+              "name": "asset_type",
+              "type": "0x1::object::Object<0x1::fungible_asset::Metadata>"
+            },
+            {
+              "name": "balance_type",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalanceType"
+            },
+            {
+              "name": "delta",
+              "type": "i64"
+            },
+            {
+              "name": "offset_balance_after",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::i64_aggregator::I64Snapshot"
+            },
+            {
+              "name": "change_type",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalanceChangeType"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "CollateralBalanceChangeType",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": true,
+      "abilities": [
+        "copy",
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "UserMovement",
+          "fields": []
+        },
+        {
+          "name": "Fee",
+          "fields": []
+        },
+        {
+          "name": "PnL",
+          "fields": []
+        },
+        {
+          "name": "Margin",
+          "fields": []
+        },
+        {
+          "name": "Liquidation",
+          "fields": []
+        },
+        {
+          "name": "TestOnly",
+          "fields": []
+        },
+        {
+          "name": "BorrowLend",
+          "fields": []
+        }
+      ]
+    },
+    {
+      "name": "CollateralBalanceSheet",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": true,
+      "abilities": [
+        "store",
+        "key"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "V1",
+          "fields": [
+            {
+              "name": "primary_asset_type",
+              "type": "0x1::object::Object<0x1::fungible_asset::Metadata>"
+            },
+            {
+              "name": "primary_store",
+              "type": "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralStore"
+            },
+            {
+              "name": "secondary_stores",
+              "type": "0x1::table::Table<0x1::object::Object<0x1::fungible_asset::Metadata>, 0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::SecondaryAssetInfo>"
+            },
+            {
+              "name": "balance_table",
+              "type": "0x1::table::Table<0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalanceType, 0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::collateral_balance_sheet::CollateralBalances>"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "CollateralBalanceType",
+      "is_native": false,
+      "is_event": false,
+      "is_enum": true,
+      "abilities": [
+        "copy",
+        "drop",
+        "store"
+      ],
+      "generic_type_params": [],
+      "fields": [],
+      "variants": [
+        {
+          "name": "Cross",
+          "fields": [
+            {
+              "name": "account",
+              "type": "address"
+            }
+          ]
+        },
+        {
+          "name": "Isolated",
+          "fields": [
+            {
+              "name": "account",
+              "type": "address"
+            },
+            {
+              "name": "market",
+              "type": "0x1::object::Object<0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::perp_market::PerpMarket>"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "functions": []
+}

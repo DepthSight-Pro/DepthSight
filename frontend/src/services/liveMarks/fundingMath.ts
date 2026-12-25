@@ -1,6 +1,6 @@
 // frontend/src/services/liveMarks/fundingMath.ts
 // Pure funding-spread math for the hedge widget (no I/O, easily testable).
-// Rates are decimals: 0.0001 === +0.0100% per settlement period.
+// Rates are decimals: 0.0001 === +0.0100% for the quoted interval.
 
 export const DEFAULT_INTERVAL_HOURS = 8;
 
@@ -17,16 +17,21 @@ export function normalizeRateTo8h(
 }
 
 /**
- * Net funding received per 8h for an OPPOSITE hedge (LONG legA + SHORT legB),
- * as a decimal fraction of notional. Positive => the pair earns funding.
+ * Net 8h funding for an equal-notional OPPOSITE hedge.
+ * Positive means the pair receives funding. Missing intervals aren't guessed.
  */
 export function netFunding8h(
 	rateA: number,
 	rateB: number,
-	intervalA?: number | null,
-	intervalB?: number | null,
-): number {
-	return normalizeRateTo8h(rateB, intervalB) - normalizeRateTo8h(rateA, intervalA);
+	intervalA: number | null | undefined,
+	intervalB: number | null | undefined,
+	legADirection: "long" | "short" = "long",
+): number | null {
+	if (!Number.isFinite(rateA) || !Number.isFinite(rateB) ||
+		!intervalA || !intervalB || !Number.isFinite(intervalA) || !Number.isFinite(intervalB) ||
+		intervalA <= 0 || intervalB <= 0) return null;
+	const longA = normalizeRateTo8h(rateB, intervalB) - normalizeRateTo8h(rateA, intervalA);
+	return legADirection === "long" || longA === 0 ? longA : -longA;
 }
 
 /** USD earned per 8h on the given notional at the net 8h rate. */
@@ -35,18 +40,6 @@ export function estimateFundingUsd8h(
 	notionalUsd: number,
 ): number {
 	return netRate8h * notionalUsd;
-}
-
-/**
- * Next settlement slot (ms) on a UTC-anchored grid.
- * Matches the standard 8h/4h/1h venue schedules (00:00, 08:00, 16:00 UTC...).
- */
-export function nextGridSlotMs(
-	intervalHours: number,
-	nowMs: number = Date.now(),
-): number {
-	const step = Math.max(1, intervalHours) * 3600_000;
-	return Math.floor(nowMs / step) * step + step;
 }
 
 /** ms -> "07:23:11" (clamped at zero). */

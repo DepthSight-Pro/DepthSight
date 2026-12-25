@@ -229,7 +229,7 @@ export const PromoCampaignModal: React.FC<PromoCampaignModalProps> = ({
 							{targetExKey === "bitget" ? (
 								<BitgetLogoSvg className="h-full w-full drop-shadow-[0_2px_8px_rgba(29,162,180,0.4)]" />
 							) : targetExLogo ? (
-								<img src={targetExLogo} alt={targetExLabel} className="h-full w-full object-contain" />
+								<img src={targetExLogo} alt={targetExLabel} className={`h-full w-full object-contain ${targetExKey === "decibel" ? "rounded-sm bg-white p-0.5" : ""}`} />
 							) : (
 								<BitgetLogoSvg className="h-full w-full drop-shadow-[0_2px_8px_rgba(29,162,180,0.4)]" />
 							)}
@@ -403,7 +403,7 @@ export const PromoCampaignModal: React.FC<PromoCampaignModalProps> = ({
 													) : targetExKey === "bitget" ? (
 														<BitgetLogoSvg className="h-full w-full" />
 													) : targetExLogo ? (
-														<img src={targetExLogo} alt={targetExLabel} className="h-full w-full object-contain" />
+														<img src={targetExLogo} alt={targetExLabel} className={`h-full w-full object-contain ${targetExKey === "decibel" ? "rounded-sm bg-white p-0.5" : ""}`} />
 													) : (
 														<BitgetLogoSvg className="h-full w-full" />
 													)

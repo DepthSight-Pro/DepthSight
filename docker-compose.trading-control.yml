@@ -1,0 +1,56 @@
+# Optional trading coordinator. Pass this overlay with the Hub files.
+services:
+  trading-control:
+    image: depthsight-backend:${HUB_IMAGE_RELEASE:?Select a private canary release}
+    profiles: [trading-canary]
+    entrypoint: []
+    env_file: .trading-controller.env
+    environment:
+      ACTIVE_TRADING_ENVIRONMENT: ${ACTIVE_TRADING_ENVIRONMENT:-}
+      HUB_TRADING_OWNERSHIP: ${HUB_TRADING_OWNERSHIP:-}
+      HUB_TRADING_TESTNET_KEYS: ${HUB_TRADING_TESTNET_KEYS:-}
+      HUB_TRADING_MANAGED_KEYS: ${HUB_TRADING_MANAGED_KEYS:-}
+      HUB_TRADING_AUTOSCALE: ${HUB_TRADING_AUTOSCALE:-false}
+      HUB_TRADING_MAINNET_GATE: ${HUB_TRADING_MAINNET_GATE:-}
+      HUB_TRADING_NEW_VENUES_ACCEPTED: ${HUB_TRADING_NEW_VENUES_ACCEPTED:-}
+      HUB_TRADING_MAINNET_FLEET_ACCEPTED: ${HUB_TRADING_MAINNET_FLEET_ACCEPTED:-}
+      HUB_TRADING_EC2_CANARY: ${HUB_TRADING_EC2_CANARY:-}
+      HUB_TRADING_WORKER: hub
+      HUB_CLOUD_MONTHLY_MICROUSD: ${HUB_CLOUD_MONTHLY_MICROUSD:-10000000}
+      HUB_CLOUD_INFRASTRUCTURE_MICROUSD: ${HUB_CLOUD_INFRASTRUCTURE_MICROUSD:-0}
+      HUB_CLOUD_TRADING_OBLIGATION_MICROUSD: ${HUB_CLOUD_TRADING_OBLIGATION_MICROUSD:-0}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_HOST: redis
+      REDIS_USERNAME: api
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "0"
+    command:
+      - bash
+      - -ec
+      - |
+        set -- \
+          --provider "$${HUB_TRADING_PROVIDER:-aws}" \
+          --max-workers "$${HUB_TRADING_MAX_WORKERS:-1}" \
+          --strategies-per-host "$${HUB_TRADING_STRATEGIES_PER_HOST:?}" \
+          --accounts-per-host "$${HUB_TRADING_ACCOUNTS_PER_HOST:-0}" \
+          --streams-per-host "$${HUB_TRADING_STREAMS_PER_HOST:-0}" \
+          --launch-cooldown-seconds "$${HUB_TRADING_LAUNCH_COOLDOWN_SECONDS:-180}" \
+          --monthly-microusd "$${HUB_TRADING_MONTHLY_MICROUSD:-0}" \
+          --rate-microusd-hour "$${HUB_TRADING_RATE_MICROUSD_HOUR:?}"
+        if [ "$${HUB_TRADING_PROVIDER:-aws}" = aws ]; then
+          set -- "$$@" \
+            --region "$${AWS_REGION:?}" --account "$${AWS_ACCOUNT_ID:?}" \
+            --fleet "$${HUB_TRADING_STACK:?}" --template "$${HUB_TRADING_TEMPLATE:?}" \
+            --version "$${HUB_TRADING_TEMPLATE_VERSION:?}" --subnet "$${HUB_TRADING_SUBNET:?}"
+        fi
+        if [ "$${HUB_TRADING_RECOVER_TERMINATED:-false}" = true ]; then
+          set -- "$$@" --recover-terminated
+        fi
+        exec python -m scripts.trading_canary fleet --watch "$$@"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    pull_policy: never
+    init: true
+    restart: unless-stopped

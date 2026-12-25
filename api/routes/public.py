@@ -118,9 +118,7 @@ async def get_shared_backtest_data(
     "/api/v1/shared/trade/{public_slug}",
     response_model=schemas.ApiResponseData[schemas.SharedTradeData],
 )
-async def get_shared_trade_data(
-    public_slug: str, db: AsyncSession = Depends(get_db)
-):
+async def get_shared_trade_data(public_slug: str, db: AsyncSession = Depends(get_db)):
     shared_trade = await crud.get_shared_trade_by_slug(db, public_slug=public_slug)
     if not shared_trade or not shared_trade.trade:
         raise HTTPException(
@@ -180,7 +178,9 @@ async def get_shared_trade_data(
         exitReason=t.exit_reason,
         strategyName=strat_name,
         pnlDisplayMode=pnl_mode,
-        maxFloatingProfit=t.max_floating_profit if shared_trade.is_prices_public else None,
+        maxFloatingProfit=t.max_floating_profit
+        if shared_trade.is_prices_public
+        else None,
         maxFloatingLoss=t.max_floating_loss if shared_trade.is_prices_public else None,
         authorUsername=user.username if user else None,
         referralCode=ref_code,
@@ -546,7 +546,9 @@ async def _render_shared_trade_html(
         raise HTTPException(status_code=404, detail="Trade not found")
 
 
-@public_router.get("/render-shared-trade/{public_slug:path}", response_class=HTMLResponse)
+@public_router.get(
+    "/render-shared-trade/{public_slug:path}", response_class=HTMLResponse
+)
 async def render_shared_trade(
     public_slug: str, request: Request, db: AsyncSession = Depends(get_db)
 ):

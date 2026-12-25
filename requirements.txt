@@ -2,9 +2,9 @@ amqp==5.3.1
 asyncpg==0.30.0
 billiard==4.2.1
 celery==5.5.3
-certifi==2025.6.15
+certifi>=2026.10.19  # CCXT >=4.5.97 requires this CA bundle
 slowapi>=0.1.9
-charset-normalizer==3.4.2
+charset-normalizer>=3.4.7  # CCXT >=4.5.97 requires 3.4.7
 click==8.2.1
 click-didyoumean==0.3.1
 click-plugins==1.1.1
@@ -31,6 +31,8 @@ uvicorn[standard]>=0.20.0,<0.30.0
 pytest>=9.0.3
 pytest-asyncio>=1.3.0
 fastapi>=0.115.0  # Needs starlette>=0.47 for security patches
+# FastAPI 0.165.1 uses the positional OpenTelemetry logger API removed in 1.46.
+opentelemetry-api<1.46
 redis==6.2.0
 SQLAlchemy
 alembic
@@ -54,7 +56,7 @@ backoff
 deap
 pyTelegramBotAPI
 python-multipart>=0.0.27
-ccxt>=4.5.64
+ccxt>=4.5.97
 aiosqlite
 aiohttp>=3.14.0  # CVE-2025-53643 fix + pip-audit fixes
 # Ensure pandas_ta is listed (it was already)
@@ -73,6 +75,7 @@ scikit-learn
 lightgbm
 xgboost
 pyarrow>=23.0.1
+boto3>=1.35,<2
 google-generativeai
 google-genai>=1.0.0
 pydantic[email]

@@ -1,4 +1,5 @@
 import pytest
+import json
 import pandas as pd
 import numpy as np
 from datetime import datetime, timezone
@@ -8,6 +9,14 @@ from bot_module.depthsight_backtester import (
     count_funding_periods,
     calculate_position_funding_pnl,
 )
+
+
+def test_optuna_trial_records_keep_duration_in_json():
+    from bot_module.backtest_execution import convert_datetimes_to_iso
+
+    payload = {"study_dataframe": [{"duration": pd.Timedelta(milliseconds=325)}]}
+    encoded = json.dumps(convert_datetimes_to_iso(payload), allow_nan=False)
+    assert json.loads(encoded)["study_dataframe"][0]["duration"] == 0.325
 
 
 def test_purged_embargo_cv():

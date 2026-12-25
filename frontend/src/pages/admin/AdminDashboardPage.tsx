@@ -28,6 +28,7 @@ import {
 	useAdminDashboardStats,
 	useAdminGetUsers,
 } from "@/lib/api";
+import { CloudCostsCard } from "./CloudCostsCard";
 
 const StatCard = ({
 	title,
@@ -184,6 +185,8 @@ const AdminDashboardPage: React.FC = () => {
 					description={fleetDescription}
 				/>
 			</div>
+
+			<CloudCostsCard />
 
 			<div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
 				<Card className="lg:col-span-1">

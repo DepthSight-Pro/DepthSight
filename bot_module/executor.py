@@ -8,6 +8,7 @@ import time
 import logging
 from typing import Dict, Any, Optional, Callable, Coroutine, List
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from urllib.parse import urlencode
 import backoff
 import pandas as pd
 
@@ -1297,15 +1298,20 @@ class BinanceExecutor:
         ):
             self._user_data_keepalive_task = None
 
+    def _user_data_stream_url(self, listen_key: str) -> str:
+        if self.ws_base_url == config.BINANCE_FUTURES_USDTM_MAINNET_USER_DATA_WS_URL:
+            return f"{self.ws_base_url}?{urlencode({'listenKey': listen_key})}"
+        return f"{self.ws_base_url}/{listen_key}"
+
     async def _user_data_ws_listener(
         self, listen_key: str, callback: Callable[[Dict[str, Any]], Coroutine]
     ):
         if not websockets:
             logger.critical("Websockets library not loaded!")
             return
-        ws_url = f"{self.ws_base_url}/{listen_key}"
+        ws_url = self._user_data_stream_url(listen_key)
         log_prefix = f"[UserDataListener:{listen_key[-6:]}]"
-        logger.info(f"{log_prefix} Starting listener loop for URL: {ws_url}")
+        logger.info(f"{log_prefix} Starting user data listener loop.")
 
         websocket = None
 
@@ -1393,7 +1399,7 @@ class BinanceExecutor:
                         logger.info(
                             f"{log_prefix} Using new listenKey for reconnect: ...{listen_key[-6:]}"
                         )
-                        ws_url = f"{self.ws_base_url}/{listen_key}"
+                        ws_url = self._user_data_stream_url(listen_key)
                         if (
                             self._user_data_keepalive_task
                             and not self._user_data_keepalive_task.done()

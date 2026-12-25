@@ -1,0 +1,12 @@
+[
+  {"category": "fixed", "item": "Illustrative Lightsail IPv4 bundle", "monthly_units": 1, "usd_per_unit": "25.00"},
+  {"category": "storage", "item": "Illustrative S3 storage per GB-month", "monthly_units": 50, "usd_per_unit": "0.023"},
+  {"category": "storage", "item": "Versioned artifacts, ECR layers and backups per GB-month", "monthly_units": 0, "usd_per_unit": "0.10"},
+  {"category": "compute", "item": "Illustrative aggregate Fargate vCPU hours", "monthly_units": 0, "usd_per_unit": "0.05"},
+  {"category": "compute", "item": "Illustrative aggregate Fargate GB-RAM hours", "monthly_units": 0, "usd_per_unit": "0.006"},
+  {"category": "network", "item": "Illustrative task IPv4 hours", "monthly_units": 0, "usd_per_unit": "0.005"},
+  {"category": "network", "item": "Illustrative transfer, regional or outbound GB", "monthly_units": 0, "usd_per_unit": "0.10"},
+  {"category": "network", "item": "Illustrative S3 GET/PUT requests, per 1,000", "monthly_units": 0, "usd_per_unit": "0.005"},
+  {"category": "logs", "item": "Illustrative CloudWatch ingestion and storage GB", "monthly_units": 0, "usd_per_unit": "0.50"},
+  {"category": "trading", "item": "Disabled EC2 testnet, hours", "monthly_units": 0, "usd_per_unit": "0.05"}
+]

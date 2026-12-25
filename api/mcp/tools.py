@@ -933,12 +933,16 @@ async def get_storage_symbols_info(
 
     project_root = Path(__file__).parent.parent.parent.resolve()
     base_path = project_root / "data_storage" / "binance" / "futures"
-    if not base_path.exists():
+    if os.getenv("CLOUD_HISTORY_BUCKET"):
+        from bot_module.cloud_history import cloud_history_catalog
+
+        symbols_data = await asyncio.to_thread(cloud_history_catalog)
+    elif base_path.exists():
+        from api.routes.admin import _scan_storage_sync
+
+        symbols_data = await asyncio.to_thread(_scan_storage_sync, base_path)
+    else:
         return []
-
-    from api.routes.admin import _scan_storage_sync
-
-    symbols_data = await asyncio.to_thread(_scan_storage_sync, base_path)
     if redis_client and symbols_data:
         try:
             # Cache in Redis for at least 24 hours (86400s)
@@ -1188,7 +1192,7 @@ async def tool_run_backtest(
     redis_client: Optional[Any] = None,
     db: Optional[AsyncSession] = None,
 ) -> str:
-    """Executes a backtest through Celery with user plan limits, quota checks, and automatic memory bank recording."""
+    """Executes a backtest with the configured executor and user plan limits."""
     if user is None:
         raise ValueError("Authenticated user is required to run backtests.")
 
@@ -1203,6 +1207,11 @@ async def tool_run_backtest(
         check_usage_quota,
         increment_concurrent_task_counter,
         increment_usage_quota,
+    )
+    from api.cloud_compute import (
+        ComputeUnavailable,
+        cloud_backtest_enabled,
+        submit_backtest,
     )
 
     clean_symbol = symbol.strip().upper()
@@ -1298,18 +1307,6 @@ async def tool_run_backtest(
             except Exception as dt_err:
                 logger.warning(f"Storage boundary date parse error: {dt_err}")
 
-    # 3. Quota and concurrency enforcement
-    quota_feature = f"run_{norm_engine}_backtest"
-    if redis_client:
-        try:
-            concurrent_check = check_concurrent_task_limit("run_backtest")
-            await concurrent_check(user, redis_client)
-            usage_check = check_usage_quota(quota_feature)
-            await usage_check(user, redis_client)
-        except Exception as e:
-            return f"Quota / Concurrency Limit Exceeded: {e}"
-
-    # 4. Celery dispatch
     priority = limits.get("celery_task_priority", 9)
     run_name = strategy_name or strategy_config.get("name") or "VisualBuilderStrategy"
 
@@ -1325,37 +1322,85 @@ async def tool_run_backtest(
         },
     }
 
+    cloud_task_id = None
     try:
-        celery_task = celery_app.send_task(
-            "run_backtest_task",
-            args=[backtest_payload, user.id],
-            priority=priority,
-        )
+        if cloud_backtest_enabled(norm_engine):
+            cloud_task_id = await submit_backtest(
+                db,
+                user,
+                redis_client,
+                backtest_payload,
+                priority,
+                engine=norm_engine,
+            )
+    except ComputeUnavailable as exc:
+        return f"Cloud backtest unavailable: {exc}"
+    except Exception as exc:
+        if getattr(exc, "status_code", None) in (403, 429):
+            return f"Quota or concurrency limit reached: {exc.detail}"
+        logger.exception("MCP could not reserve a cloud backtest")
+        return "Cloud backtest admission is temporarily unavailable."
 
-        if redis_client:
-            await increment_concurrent_task_counter(user.id, redis_client)
-            await increment_usage_quota(user.id, quota_feature, redis_client)
+    quota_feature = f"run_{norm_engine}_backtest"
+    if redis_client and not cloud_task_id:
+        try:
+            concurrent_check = check_concurrent_task_limit("run_backtest")
+            await concurrent_check(user, redis_client, db)
+            usage_check = check_usage_quota(quota_feature)
+            await usage_check(user, redis_client)
+        except Exception as e:
+            return f"Quota / Concurrency Limit Exceeded: {e}"
 
-        logger.info(f"MCP User {user.username} queued backtest task {celery_task.id}")
+    try:
+        if cloud_task_id:
+            from api.database import AsyncSessionLocal
 
-        # 5. Wait for result asynchronously (up to 60 seconds)
-        max_wait_seconds = 60
-        waited = 0.0
-        while not celery_task.ready() and waited < max_wait_seconds:
-            await asyncio.sleep(0.5)
-            waited += 0.5
+            task_id = cloud_task_id
+            ready = False
+            task_result = None
+            deadline = asyncio.get_running_loop().time() + 60
+            while asyncio.get_running_loop().time() < deadline:
+                async with AsyncSessionLocal() as poll_session:
+                    task = await crud.get_task(poll_session, user.id, task_id)
+                    if task and task.status in {"COMPLETED", "SUCCESS"}:
+                        task_result = task.results
+                        ready = True
+                        break
+                    if task and task.status in {"FAILED", "FAILURE", "REVOKED"}:
+                        raise ValueError(
+                            task.error_message or "Cloud backtest did not complete."
+                        )
+                await asyncio.sleep(1)
+        else:
+            celery_task = celery_app.send_task(
+                "run_backtest_task",
+                args=[backtest_payload, user.id],
+                priority=priority,
+            )
+            task_id = celery_task.id
 
-        if not celery_task.ready():
+            if redis_client:
+                await increment_concurrent_task_counter(user.id, redis_client)
+                await increment_usage_quota(user.id, quota_feature, redis_client)
+
+            logger.info(f"MCP User {user.username} queued backtest task {task_id}")
+            waited = 0.0
+            while not celery_task.ready() and waited < 60:
+                await asyncio.sleep(0.5)
+                waited += 0.5
+            ready = celery_task.ready()
+            task_result = celery_task.result if ready else None
+
+        if not ready:
             return (
                 f"### Backtest Queued (Processing Asynchronously)\n"
-                f"- **Task ID**: `{celery_task.id}`\n"
+                f"- **Task ID**: `{task_id}`\n"
                 f"- **Symbol**: {clean_symbol}\n"
                 f"- **Engine**: {engine}\n"
                 f"- **Status**: The simulation is running in the background. "
                 f"Execution took longer than 60s. Results will be saved to your account."
             )
 
-        task_result = celery_task.result
         if isinstance(task_result, Exception):
             raise task_result
 
@@ -1441,11 +1486,8 @@ async def tool_run_backtest(
         memory_status_note = ""
         try:
             import hashlib
-            from api.agent_autopilot import (
-                run_rule_synthesis,
-                evaluate_rule_lifecycle,
-                compute_safe_calmar,
-            )
+            from api.agent_autopilot import compute_safe_calmar
+            from api.ai_workflows import schedule_memory_maintenance
             from api.database import async_session_factory
 
             calmar_score = compute_safe_calmar(pnl, max_dd, trades)
@@ -1529,17 +1571,19 @@ async def tool_run_backtest(
                     except Exception:
                         pass
 
-            # Trigger background rule synthesis and lifecycle evaluation
-            asyncio.create_task(run_rule_synthesis(user.id, strat_type))
-            asyncio.create_task(
-                evaluate_rule_lifecycle(user.id, strategy_config, pnl, strat_type)
-            )
+            try:
+                maintenance = await schedule_memory_maintenance(
+                    user.id, saved_mem.id, strat_type, evaluation=(strategy_config, pnl)
+                )
+            except Exception:
+                logger.warning("Could not schedule memory maintenance", exc_info=True)
+                maintenance = "temporarily unavailable"
 
             memory_status_note = (
                 f"\n\n🧠 **Memory Bank Auto-Recorded**:\n"
                 f"- Run saved as `{outcome.upper()}` for `{clean_symbol}` (`{strat_type}`).\n"
                 f"- Assigned tags: {', '.join(f'`{t}`' for t in clean_tags)}.\n"
-                f"- Background rule synthesis & lifecycle active (synthesizes new rules every 3+ insights)."
+                f"- Background rule synthesis and lifecycle: `{maintenance}`."
             )
             if not actual_reasoning:
                 memory_status_note += "\n- ⚠️ *Notice: No `reasoning` parameter provided. Always provide `reasoning` in run_backtest to help the Memory Engine extract higher quality rules.*"
@@ -1737,7 +1781,7 @@ async def tool_run_backtest(
             kpi_lines.append(f"- **Avg Trade PnL**: ${avg_trade_pnl:+,.2f}")
         if run_id:
             kpi_lines.append(f"- **Run ID**: `{run_id}`")
-        kpi_lines.append(f"- **Task ID**: `{celery_task.id}`")
+        kpi_lines.append(f"- **Task ID**: `{task_id}`")
 
         # Telemetry from analytics_report (Event Log & Rejections matching UI screenshot)
         telemetry_text = "\n\n" + format_event_log_markdown(
@@ -2017,11 +2061,14 @@ async def tool_store_agent_memory(
 
     # Trigger background rule synthesis (exactly like platform autopilot)
     try:
-        from api.agent_autopilot import run_rule_synthesis
+        from api.ai_workflows import schedule_memory_maintenance
 
-        asyncio.create_task(run_rule_synthesis(user.id, clean_strat_type))
+        maintenance = await schedule_memory_maintenance(
+            user.id, saved.id, clean_strat_type
+        )
     except Exception as e:
         logger.debug(f"Rule synthesis trigger skipped: {e}")
+        maintenance = "temporarily unavailable"
 
     # Trigger community promotion if user opted in and outcome was success
     if clean_outcome == "success" and getattr(user, "share_community_memories", False):
@@ -2056,7 +2103,7 @@ async def tool_store_agent_memory(
         f"- **Outcome**: `{saved.outcome}`\n"
         f"- **Tags**: {', '.join(f'`{t}`' for t in saved.tags or [])}\n\n"
         f"**Active Tag Pool ({len(updated_tags)} tags):** {tags_pool_str}\n"
-        f"*(Background rule synthesis automatically checks for new rules when 3+ insights exist for {clean_strat_type})*"
+        f"*Background rule synthesis: `{maintenance}`.*"
     )
 
 

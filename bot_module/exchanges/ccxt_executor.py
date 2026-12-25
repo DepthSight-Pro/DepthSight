@@ -35,6 +35,12 @@ class CcxtExecutor:
         **kwargs: Any,
     ):
         self.exchange_id = exchange_id.lower()
+        private_config = dict(kwargs, market_type=market_type, sandbox=sandbox)
+        bybit_demo = kwargs.get("bybit_demo", False)
+        if bybit_demo and (exchange_id != "bybit" or not sandbox):
+            raise ValueError("Bybit Demo requires a Bybit sandbox executor")
+        rest_only = kwargs.pop("rest_only", False)
+        public_catalog = kwargs.pop("public_catalog", True)
         self.market_type = market_type or config.TRADING_MARKET_TYPE
         self.api_key = api_key
         self.api_secret = api_secret
@@ -130,6 +136,7 @@ class CcxtExecutor:
 
         # Configure Hyperliquid Builder Fee / options
         if self.exchange_id == "hyperliquid":
+            self._hyperliquid_client_refs: dict[str, str] = {}
             builder_address = getattr(config, "HYPERLIQUID_BUILDER_ADDRESS", None)
             if builder_address:
                 raw_rate = builder_fee_rate or getattr(
@@ -225,9 +232,10 @@ class CcxtExecutor:
                 f"Binance REST API URL patched for Sandbox (Demo Trading): {self._exchange.urls['api']}"
             )
 
+        self._private_client_config = (exchange_id, api_key, api_secret, private_config)
         # Initialize CCXT Pro WebSocket client for User Data Stream
         ccxtpro_class = getattr(ccxtpro, ccxt_name, None)
-        if ccxtpro_class:
+        if ccxtpro_class and not rest_only:
             pro_config = exchange_config.copy()
             self._exchange_pro = ccxtpro_class(pro_config)
 
@@ -246,17 +254,23 @@ class CcxtExecutor:
             self._exchange_pro = None
 
         if self.exchange_id == "hyperliquid":
+
             async def _noop_handle_builder_fee():
                 return True
 
             self._exchange.handle_builder_fee_approval = _noop_handle_builder_fee
             if self._exchange_pro:
-                self._exchange_pro.handle_builder_fee_approval = _noop_handle_builder_fee
+                self._exchange_pro.handle_builder_fee_approval = (
+                    _noop_handle_builder_fee
+                )
 
         logger.info(
             f"CcxtExecutor initialized for {self.exchange_id} (Sandbox: {self.sandbox}, Market: {self.market_type})"
         )
-        if self.sandbox and self.exchange_id not in {"binance", "weex"}:
+        if bybit_demo:
+            for exchange in filter(None, (self._exchange, self._exchange_pro)):
+                exchange.enable_demo_trading(True)
+        elif self.sandbox and self.exchange_id not in {"binance", "weex"}:
             self._exchange.set_sandbox_mode(True)
             if self._exchange_pro:
                 self._exchange_pro.set_sandbox_mode(True)
@@ -319,22 +333,20 @@ class CcxtExecutor:
                         "public": "wss://open-api-vst-testnet.bingx.com/market-data",
                         "private": "wss://open-api-vst-testnet.bingx.com/market-data",
                     }
-                    # Fix for NoneType + str error in BingX sandbox
-                    for exchange in (self._exchange, self._exchange_pro):
-                        if isinstance(exchange.urls.get("api"), dict):
-                            for key in list(exchange.urls["api"].keys()):
-                                if key != "ws":
-                                    exchange.urls["api"][key] = (
-                                        "https://open-api-vst.bingx.com/openApi"
-                                    )
-                        else:
-                            exchange.urls["api"] = (
-                                "https://open-api-vst.bingx.com/openApi"
-                            )
                     if isinstance(self._exchange_pro.urls.get("api"), dict):
                         self._exchange_pro.urls["api"]["ws"] = {
                             "linear": "wss://vst-open-api-ws.bingx.com/swap-market",
                         }
+                # Fix for NoneType + str error in BingX sandbox
+                for exchange in filter(None, (self._exchange, self._exchange_pro)):
+                    if isinstance(exchange.urls.get("api"), dict):
+                        for key in list(exchange.urls["api"].keys()):
+                            if key != "ws":
+                                exchange.urls["api"][key] = (
+                                    "https://open-api-vst.bingx.com/openApi"
+                                )
+                    else:
+                        exchange.urls["api"] = "https://open-api-vst.bingx.com/openApi"
 
                 if self.supports_positions:
 
@@ -398,6 +410,13 @@ class CcxtExecutor:
             if self._exchange_pro:
                 self._patch_gateio_swap_market_loader(self._exchange_pro)
 
+        if (
+            public_catalog
+            and config.CCXT_SHARED_PUBLIC_MARKETS
+            and not (self.sandbox and self.exchange_id in {"bingx", "gateio", "bitget"})
+        ):
+            self._use_public_markets()
+
         self.reconnecting_task = None
         self.user_data_stream_active = False
         self._user_data_running = False
@@ -414,6 +433,71 @@ class CcxtExecutor:
         logger.info(
             f"CcxtExecutor initialized for exchange: {self.exchange_id}, market: {self.market_type}, sandbox: {self.sandbox}"
         )
+
+    def _use_public_markets(self):
+        from bot_module.exchanges.market_catalog import PublicMarketCatalog
+
+        key = (self.exchange_id, self.sandbox, self.market_type)
+
+        async def build():
+            reader = CcxtExecutor(
+                key[0],
+                "",
+                "",
+                market_type=key[2],
+                sandbox=key[1],
+                rest_only=True,
+                public_catalog=False,
+            )
+            try:
+                from types import SimpleNamespace
+
+                public = reader._exchange
+                await public.load_markets()
+                fields = (
+                    "id",
+                    "markets",
+                    "markets_by_id",
+                    "symbols",
+                    "ids",
+                    "currencies",
+                    "currencies_by_id",
+                    "baseCurrencies",
+                    "quoteCurrencies",
+                    "codes",
+                )
+                helpers = public.options.get("marketHelperProps", [])
+                options = {name: public.options.get(name) for name in helpers}
+                options["marketHelperProps"] = helpers
+                return SimpleNamespace(
+                    **{name: getattr(public, name) for name in fields},
+                    options=options,
+                )
+            finally:
+                await reader.close()
+
+        def attach(client):
+            previous_load = client.load_markets
+
+            async def load_markets(reload=False, params=None):
+                if params:
+                    return await previous_load(reload, params)
+                # Async synchronization belongs to the worker loop (also relevant to tests).
+                loop = asyncio.get_running_loop()
+                catalog = getattr(loop, "_depthsight_public_markets", None)
+                if catalog is None:
+                    catalog = PublicMarketCatalog(config.CCXT_PUBLIC_MARKET_TTL_SECONDS)
+                    loop._depthsight_public_markets = catalog
+                source = await catalog.load(key, build)
+                if client.markets is not source.markets:
+                    client.set_markets_from_exchange(source)
+                return client.markets
+
+            client.load_markets = load_markets
+
+        attach(self._exchange)
+        if self._exchange_pro is not None:
+            attach(self._exchange_pro)
 
     # Exchange error codes that mean "this key/account will never work until
     # the user acts" (expired/revoked key, abnormal account). Unlike network
@@ -765,15 +849,51 @@ class CcxtExecutor:
         # `Symbol 'BTCUSDT' is NOT valid for market 'futures_usdtm'. Subscription SKIPPED.`
         # See depthsight session note 2026-09-18 -> 19 for the full trace.
         top_volume_futures_usdtm = [
-            "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT",
-            "ADAUSDT", "AVAXUSDT", "TRXUSDT", "LINKUSDT", "DOTUSDT",
-            "MATICUSDT", "LTCUSDT", "BCHUSDT", "NEARUSDT", "ATOMUSDT",
-            "UNIUSDT", "XLMUSDT", "FILUSDT", "APTUSDT", "ARBUSDT",
-            "OPUSDT", "INJUSDT", "TIAUSDT", "SEIUSDT", "SUIUSDT",
-            "FTMUSDT", "ALGOUSDT", "EGLDUSDT", "SANDUSDT", "MANAUSDT",
-            "AXSUSDT", "CHZUSDT", "FLOWUSDT", "ROSEUSDT", "CRVUSDT",
-            "LDOUSDT", "GRTUSDT", "RNDRUSDT", "FETUSDT", "PYTHUSDT",
-            "JTOUSDT", "JUPUSDT", "BLURUSDT", "ENAUSDT", "ONDOUSDT",
+            "BTCUSDT",
+            "ETHUSDT",
+            "SOLUSDT",
+            "XRPUSDT",
+            "DOGEUSDT",
+            "ADAUSDT",
+            "AVAXUSDT",
+            "TRXUSDT",
+            "LINKUSDT",
+            "DOTUSDT",
+            "MATICUSDT",
+            "LTCUSDT",
+            "BCHUSDT",
+            "NEARUSDT",
+            "ATOMUSDT",
+            "UNIUSDT",
+            "XLMUSDT",
+            "FILUSDT",
+            "APTUSDT",
+            "ARBUSDT",
+            "OPUSDT",
+            "INJUSDT",
+            "TIAUSDT",
+            "SEIUSDT",
+            "SUIUSDT",
+            "FTMUSDT",
+            "ALGOUSDT",
+            "EGLDUSDT",
+            "SANDUSDT",
+            "MANAUSDT",
+            "AXSUSDT",
+            "CHZUSDT",
+            "FLOWUSDT",
+            "ROSEUSDT",
+            "CRVUSDT",
+            "LDOUSDT",
+            "GRTUSDT",
+            "RNDRUSDT",
+            "FETUSDT",
+            "PYTHUSDT",
+            "JTOUSDT",
+            "JUPUSDT",
+            "BLURUSDT",
+            "ENAUSDT",
+            "ONDOUSDT",
         ]
         top_volume_spot = top_volume_futures_usdtm
 
@@ -900,8 +1020,11 @@ class CcxtExecutor:
         elif self.exchange_id == "hyperliquid":
             import hashlib
 
-            clean_hex = "".join(c for c in cid_str if c in "0123456789abcdefABCDEF")
-            if cid_str.startswith("0x") and len(clean_hex) == 32:
+            if (
+                len(cid_str) == 34
+                and cid_str.startswith("0x")
+                and all(c in "0123456789abcdefABCDEF" for c in cid_str[2:])
+            ):
                 return cid_str
             hex_hash = hashlib.md5(cid_str.encode("utf-8")).hexdigest()
             return f"0x{hex_hash}"
@@ -919,6 +1042,9 @@ class CcxtExecutor:
         price = kwargs.get("price")
 
         params = {}
+        managed_okx = self.exchange_id == "okx" and getattr(
+            self, "require_single_write_attempt", False
+        )
         if self.exchange_id == "weex":
             broker_id = getattr(config, "WEEX_BROKER_ID", None)
             if broker_id:
@@ -938,7 +1064,10 @@ class CcxtExecutor:
         stop_price = kwargs.get("stopPrice")
         if stop_price is not None:
             trigger_price = float(stop_price)
-            if self.exchange_id == "bitget":
+            if managed_okx:
+                params["stopLossPrice"] = trigger_price
+                params["slTriggerPxType"] = "last"
+            elif self.exchange_id == "bitget":
                 try:
                     trigger_price = float(
                         self._exchange.price_to_precision(ccxt_symbol, trigger_price)
@@ -1003,11 +1132,20 @@ class CcxtExecutor:
             cid = self.format_client_order_id(raw_cid)
             params["clientOrderId"] = cid
             params.pop("newClientOrderId", None)
+            if self.exchange_id == "hyperliquid" and cid != raw_cid:
+                self._hyperliquid_client_refs[cid] = str(raw_cid)
+                if len(self._hyperliquid_client_refs) > 4096:
+                    self._hyperliquid_client_refs.pop(
+                        next(iter(self._hyperliquid_client_refs))
+                    )
 
         if kwargs.get("timeInForce") is not None:
             params["timeInForce"] = kwargs.get("timeInForce")
 
-        if self.exchange_id == "okx" and self.supports_positions:
+        if managed_okx:
+            params["tdMode"] = "cross"
+            params["hedged"] = False
+        elif self.exchange_id == "okx" and self.supports_positions:
             is_dual = await self._get_okx_dual_side()
             if is_dual:
                 if kwargs.get("positionSide") is not None:
@@ -1032,7 +1170,7 @@ class CcxtExecutor:
         elif kwargs.get("positionSide") is not None:
             params["positionSide"] = kwargs.get("positionSide")
 
-        if kwargs.get("closePosition") is not None:
+        if not managed_okx and kwargs.get("closePosition") is not None:
             params["closePosition"] = kwargs.get("closePosition")
 
         if self.exchange_id == "gateio" and self.supports_positions:
@@ -1188,7 +1326,11 @@ class CcxtExecutor:
                 if ticker and ticker.get("price"):
                     price = float(ticker["price"])
 
-            if self.exchange_id == "hyperliquid" and ccxt_type == "market" and price is None:
+            if (
+                self.exchange_id == "hyperliquid"
+                and ccxt_type == "market"
+                and price is None
+            ):
                 # Hyperliquid on-chain protocol does not have pure unbounded market orders;
                 # CCXT calculates the max slippage boundary IOC limit price (default 5%) based on the reference price.
                 if stop_price is not None:
@@ -1217,7 +1359,8 @@ class CcxtExecutor:
                             price = None
                 if price is not None:
                     params.setdefault(
-                        "slippage", getattr(config, "HYPERLIQUID_MARKET_SLIPPAGE", "0.05")
+                        "slippage",
+                        getattr(config, "HYPERLIQUID_MARKET_SLIPPAGE", "0.05"),
                     )
 
             request_amount = self._amount_for_exchange_request(ccxt_symbol, quantity)
@@ -1225,15 +1368,45 @@ class CcxtExecutor:
                 f"CCXT: Placing order {symbol} {side} {order_type} Qty={quantity} Price={price} Params={params}"
             )
             try:
-                order = await self._exchange.create_order(
-                    symbol=ccxt_symbol,
-                    type=ccxt_type,
-                    side=ccxt_order_side,
-                    amount=request_amount,
-                    price=float(price) if price is not None else None,
-                    params=params,
-                )
+                if managed_okx and order_type_upper == "STOP_MARKET":
+                    # The installed CCXT version uses clOrdId for this endpoint.
+                    # Use the algo reference the reconciliation API can look up.
+                    await self._exchange.load_markets()
+                    request = self._exchange.create_order_request(
+                        ccxt_symbol,
+                        ccxt_type,
+                        ccxt_order_side,
+                        request_amount,
+                        None,
+                        params,
+                    )
+                    request.pop("clOrdId", None)
+                    request["algoClOrdId"] = params["clientOrderId"]
+                    response = await self._call_exchange_method(
+                        ["privatePostTradeOrderAlgo"], request
+                    )
+                    items = response["data"]
+                    if (
+                        response["code"] != "0"
+                        or len(items) != 1
+                        or items[0]["sCode"] != "0"
+                    ):
+                        raise ValueError("OKX did not acknowledge the managed stop")
+                    order = self._exchange.parse_order(
+                        items[0], self._exchange.market(ccxt_symbol)
+                    )
+                else:
+                    order = await self._exchange.create_order(
+                        symbol=ccxt_symbol,
+                        type=ccxt_type,
+                        side=ccxt_order_side,
+                        amount=request_amount,
+                        price=float(price) if price is not None else None,
+                        params=params,
+                    )
             except Exception as order_exc:
+                if getattr(self, "require_single_write_attempt", False):
+                    raise
                 exc_str = str(order_exc)
                 if self.exchange_id == "bitget" and "40774" in exc_str:
                     logger.warning(
@@ -1409,6 +1582,8 @@ class CcxtExecutor:
                 if is_algo_order:
                     params["stop"] = True
                     params["trigger"] = True
+                    if getattr(self, "require_single_write_attempt", False):
+                        params["planType"] = "loss_plan"
             if self.exchange_id == "okx" and is_algo_order:
                 params["trigger"] = True
                 params["stop"] = True
@@ -1443,9 +1618,18 @@ class CcxtExecutor:
                         params["clientOrderId"] = cloid
                 else:
                     if not order_id_to_use:
+                        if self.exchange_id in {"okx", "weex", "bitget"} and getattr(
+                            self, "require_single_write_attempt", False
+                        ):
+                            origClientOrderId = self.format_client_order_id(
+                                origClientOrderId
+                            )
                         order_id_to_use = origClientOrderId
                         params["clientOrderId"] = origClientOrderId
-                    elif self.exchange_id not in {"okx", "weex"}:
+                    elif self.exchange_id not in {"okx", "weex"} and not (
+                        self.exchange_id == "bitget"
+                        and getattr(self, "require_single_write_attempt", False)
+                    ):
                         # On OKX and WEEX, passing clientOrderId in params causes CCXT
                         # to override/discard orderId (algoId), breaking trigger order cancellation.
                         params["clientOrderId"] = origClientOrderId
@@ -2214,6 +2398,22 @@ class CcxtExecutor:
             )
         return []
 
+    async def managed_exit_trades(self, symbol, order_id):
+        """Return recent fills with the exact order reference and base quantities."""
+        expected_symbol = self._normalize_symbol(symbol)
+        fills = []
+        for trade in await self.get_my_trades(symbol, limit=100):
+            if (
+                str(trade.get("order")) != order_id
+                or trade.get("symbol") != expected_symbol
+            ):
+                continue
+            amount = trade["amount"]
+            if self._uses_contract_units():
+                amount = self._contracts_to_base_quantity(expected_symbol, amount)
+            fills.append({**trade, "amount": amount})
+        return fills
+
     async def fetch_ohlcv(
         self,
         symbol: str,
@@ -2238,6 +2438,88 @@ class CcxtExecutor:
             )
             return []
 
+    def verify_managed_demo_transport(self):
+        """Verify CCXT's signed routing locally before the managed Demo account is read."""
+        from urllib.parse import urlsplit
+
+        from bot_module.trading_ownership import TradingWriteBlocked
+
+        if self.sandbox and self.exchange_id == "hyperliquid":
+            for client in (self._exchange, self._exchange_pro):
+                if client is None:
+                    continue
+                endpoints = client.urls["api"]
+                if any(
+                    endpoints.get(visibility) != "https://api.hyperliquid-testnet.xyz"
+                    for visibility in ("public", "private")
+                ) or (
+                    "ws" in endpoints
+                    and endpoints["ws"].get("public")
+                    != "wss://api.hyperliquid-testnet.xyz/ws"
+                ):
+                    raise TradingWriteBlocked(
+                        "CCXT did not configure Hyperliquid Testnet"
+                    )
+            return
+
+        routes = {
+            "bybit": ("v5/user/query-api", ["private"], "api-demo.bybit.com", None),
+            "okx": (
+                "account/config",
+                ["private"],
+                "www.okx.com",
+                "x-simulated-trading",
+            ),
+            "bitget": (
+                "v2/mix/account/accounts",
+                ["private", "mix"],
+                "api.bitget.com",
+                "paptrading",
+            ),
+        }
+        if not self.sandbox or self.exchange_id not in routes:
+            raise TradingWriteBlocked("Managed Demo requires an explicit sandbox route")
+        path, api, host, marker = routes[self.exchange_id]
+        for client in (self._exchange, self._exchange_pro):
+            if client is None:
+                continue
+            signed = client.sign(path, api, "GET", {})
+            address = urlsplit(signed["url"])
+            headers = {
+                key.lower(): value
+                for key, value in client.prepare_request_headers(
+                    signed["headers"]
+                ).items()
+            }
+            if (
+                address.scheme != "https"
+                or address.netloc != host
+                or (marker and headers.get(marker) != "1")
+            ):
+                raise TradingWriteBlocked("CCXT did not produce a Demo account request")
+        if self.exchange_id == "bitget":
+            # Bitget Demo responds to Unified settings even when the funds
+            # and positions used by managed trading are on Classic USDT-M.
+            for client in (self._exchange, self._exchange_pro):
+                if client is not None:
+                    client.options["uta"] = False
+        if self._exchange_pro and self.exchange_id in {"bybit", "okx"}:
+            ws = self._exchange_pro.urls["api"]["ws"]
+            private = ws["private"]["contract"] if self.exchange_id == "bybit" else ws
+            expected = (
+                "stream-demo.{hostname}"
+                if self.exchange_id == "bybit"
+                else "wspap.okx.com"
+            )
+            if urlsplit(private).hostname != expected:
+                raise TradingWriteBlocked(
+                    "CCXT did not configure its private Demo stream"
+                )
+
+    def _make_private_pro(self):
+        exchange, key, secret, options = self._private_client_config
+        return CcxtExecutor(exchange, key, secret, **options)._exchange_pro
+
     async def start_user_data_stream(
         self, callback: Callable[[Dict[str, Any]], Coroutine[Any, Any, Any]]
     ) -> Any:
@@ -2256,6 +2538,12 @@ class CcxtExecutor:
             )
             return None
 
+        private_pro = self._exchange_pro
+        if config.MARKET_DATA_FANOUT_MODE != "redis":
+            # Direct mode uses the original client for public subscriptions.
+            # A separate private transport can be closed without dropping them.
+            private_pro = self._make_private_pro()
+        self._private_pro = private_pro
         self._user_data_running = True
         # Health of the private WS: set True on first received batch, False on errors.
         # Controllers use it to decide whether REST fallback polling is needed.
@@ -2265,9 +2553,7 @@ class CcxtExecutor:
         self._user_data_tasks: List[asyncio.Task] = []
 
         # Gate.io requires UID for private websocket subscriptions
-        if self.exchange_id == "gateio" and not getattr(
-            self._exchange_pro, "uid", None
-        ):
+        if self.exchange_id == "gateio" and not getattr(private_pro, "uid", None):
             try:
                 # Try to fetch account info to get UID
                 # We call fetch_balance directly on the REST client to get the raw 'info' field
@@ -2314,7 +2600,7 @@ class CcxtExecutor:
                         params["productType"] = "USDT-FUTURES"
                     params.update(listener_params)
 
-                    orders = await self._exchange_pro.watch_orders(params=params)
+                    orders = await private_pro.watch_orders(params=params)
                     self._user_data_failures = 0
                     self._reset_auth_breaker()
                     if orders:
@@ -2396,6 +2682,12 @@ class CcxtExecutor:
                     await task
                 except asyncio.CancelledError:
                     pass
+        self._user_data_tasks = []
+        self._user_data_task = None
+        private_pro = getattr(self, "_private_pro", None)
+        if private_pro is not None:
+            await private_pro.close()
+            self._private_pro = None
         logger.info(f"CCXT Pro UserData Stream stopped for {self.exchange_id}.")
 
     def is_user_data_healthy(self) -> bool:
@@ -2467,7 +2759,11 @@ class CcxtExecutor:
         uid = str(uid or "").strip()
         if not uid:
             return
-        for exchange in (self._exchange, self._exchange_pro):
+        for exchange in (
+            self._exchange,
+            self._exchange_pro,
+            getattr(self, "_private_pro", None),
+        ):
             if exchange is None:
                 continue
             exchange.uid = uid
@@ -2801,6 +3097,7 @@ class CcxtExecutor:
             or info.get("updatedTime"),
             "price": str(effective_price or 0),
             "avgPrice": str(effective_price or 0),
+            "executionAverage": str(average) if average > 0 else None,
             "stopPrice": str(trigger_price or "0"),
             "origQty": str(amount or 0),
             "executedQty": str(filled or 0),
@@ -2877,9 +3174,13 @@ class CcxtExecutor:
                 )
 
         fee = ccxt_order.get("fee") or {}
+        client_ref = ccxt_order.get("clientOrderId") or ""
+        if self.exchange_id == "hyperliquid":
+            # Exchange events can arrive before the placement response.
+            client_ref = self._hyperliquid_client_refs.get(client_ref, client_ref)
         order_data = {
             "s": self._to_legacy_symbol(raw_symbol),
-            "c": ccxt_order.get("clientOrderId") or "",
+            "c": client_ref,
             "S": str(ccxt_order.get("side") or "").upper(),
             "o": str(ccxt_order.get("type") or "").upper(),
             "ot": str(ccxt_order.get("type") or "").upper(),

@@ -38,6 +38,8 @@ import {
 } from "@/lib/api";
 import type { HubMiningConfig } from "@/types/api";
 
+const NATIVE_PERP_IDS = new Set(["risex", "decibel"]);
+
 const PRESET_EXCHANGES = [
 	{ id: "weex_futures", name: "WEEX Futures" },
 	{ id: "weex_spot", name: "WEEX Spot" },
@@ -51,6 +53,8 @@ const PRESET_EXCHANGES = [
 	{ id: "bitget_spot", name: "Bitget Spot" },
 	{ id: "hyperliquid_futures", name: "Hyperliquid Perps" },
 	{ id: "hyperliquid_spot", name: "Hyperliquid Spot" },
+	{ id: "risex", name: "RISEx Perps" },
+	{ id: "decibel", name: "Decibel Perps" },
 ];
 
 // Broker XLSX importers live in closed-source hub_private and may be absent
@@ -566,6 +570,9 @@ const AdminMiningPage: React.FC = () => {
 											<p className="text-xs text-muted-foreground">
 												Select exchanges and markets where trade volume qualifies for $DEPTH mining rewards.
 											</p>
+											<p className="text-xs text-muted-foreground mt-1">
+												{t("adminNativePerpMiningHint")}
+											</p>
 										</div>
 
 										<div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2">
@@ -629,6 +636,14 @@ const AdminMiningPage: React.FC = () => {
 
 											<div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
 												{eligibleExchanges.map((ex) => {
+													if (NATIVE_PERP_IDS.has(ex)) {
+														return (
+															<div key={ex} className="flex items-center justify-between gap-2 p-2.5 border rounded-lg bg-background/50 text-xs">
+																<span className="font-mono font-semibold">{ex}</span>
+																<span className="text-muted-foreground text-right">{t("adminNativeVerifiedFees")}</span>
+															</div>
+														);
+													}
 													const currentRate = rebateRates[ex] ?? 0.60;
 													return (
 														<div key={ex} className="flex items-center justify-between p-2.5 border rounded-lg bg-background/50 text-xs">

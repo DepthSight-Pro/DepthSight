@@ -947,7 +947,7 @@ const AdminPromoPage: React.FC = () => {
 									>
 										<div className="h-5 w-5 rounded-md bg-muted/40 border border-border/50 p-0.5 flex items-center justify-center shrink-0">
 											{logo ? (
-												<img src={logo} alt={exLabel} className="h-full w-full object-contain" />
+												<img src={logo} alt={exLabel} className={`h-full w-full object-contain ${logo === exchangeLogos.decibel ? "bg-white rounded-sm p-0.5" : ""}`} />
 											) : (
 												<Gift className="h-3.5 w-3.5 text-primary" />
 											)}
@@ -1142,7 +1142,7 @@ const AdminPromoPage: React.FC = () => {
 														<img
 															src={logo}
 															alt={label}
-															className={`h-full w-full object-contain ${isBitget ? "grayscale contrast-125" : ""}`}
+															className={`h-full w-full object-contain ${isBitget ? "grayscale contrast-125" : logo === exchangeLogos.decibel ? "bg-white rounded-sm p-0.5" : ""}`}
 														/>
 													) : (
 														<Globe className="h-4 w-4 text-cyan-400" />
@@ -2745,7 +2745,7 @@ const AdminPromoPage: React.FC = () => {
 										style={{ borderColor: `${currentBrandColor}60` }}
 									>
 										{currentExLogo ? (
-											<img src={currentExLogo} alt={currentExLabel} className="h-full w-full object-contain" />
+											<img src={currentExLogo} alt={currentExLabel} className={`h-full w-full object-contain ${currentExLogo === exchangeLogos.decibel ? "bg-white rounded-md p-1" : ""}`} />
 										) : (
 											<Gift className="h-6 w-6 text-primary" />
 										)}
@@ -2854,7 +2854,7 @@ const AdminPromoPage: React.FC = () => {
 												) : (
 													<div className="h-4 w-4 rounded flex items-center justify-center shrink-0">
 														{currentExLogo ? (
-															<img src={currentExLogo} alt="" className="h-3.5 w-3.5 object-contain" />
+															<img src={currentExLogo} alt="" className={`h-3.5 w-3.5 object-contain ${currentExLogo === exchangeLogos.decibel ? "bg-white rounded-sm p-0.5" : ""}`} />
 														) : (
 															<Sparkles className="h-3.5 w-3.5 text-cyan-400" />
 														)}

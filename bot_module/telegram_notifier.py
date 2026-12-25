@@ -9,7 +9,7 @@ import traceback
 import json
 
 from telebot.async_telebot import AsyncTeleBot  # type: ignore
-from telebot.apihelper import ApiTelegramException  # type: ignore
+from telebot.asyncio_helper import ApiTelegramException  # type: ignore
 import backoff  # type: ignore
 
 from bot_module import config
@@ -25,7 +25,7 @@ def _escape_markdown_v2(text: Any) -> str:
     if text is None:
         return ""
     text = str(text)
-    escape_chars = r"_*[]()~`>#+-.=|{}!"
+    escape_chars = r"\_*[]()~`>#+-.=|{}!"
     return "".join(f"\\{char}" if char in escape_chars else char for char in text)
 
 
@@ -313,13 +313,14 @@ class TelegramNotifier:
                 f"Telegram API Error for chat_id {target_chat_id}: {e.error_code} - {e.description}"
             )
             if e.error_code == 400 and "can't parse entities" in e.description.lower():
-                logger.error(
-                    "MarkdownV2 parsing error. Message content (first 500 chars):\n"
-                    + text[:500]
-                )
-                # Attempting to send without Markdown
+                logger.warning("Telegram rejected MarkdownV2; sending plain text")
+                # AsyncTeleBot inherits its default MarkdownV2 mode when
+                # parse_mode is None or omitted. Explicitly suppress it.
                 await self.bot.send_message(
-                    target_chat_id, text, disable_web_page_preview=True
+                    target_chat_id,
+                    text,
+                    parse_mode="",
+                    disable_web_page_preview=True,
                 )
             elif e.error_code == 429:  # Too Many Requests
                 retry_after = e.result_json.get("parameters", {}).get("retry_after", 30)
@@ -942,15 +943,20 @@ class TelegramNotifier:
             ).strftime("%d.%m.%Y %H:%M:%S UTC")
         )
 
+        heading = {
+            "warning": "⚠️ *Account verification warning*",
+            "info": "✅ *Exchange connection recovered*",
+        }.get(data.get("severity"), "🆘 *Critical bot error\\!*")
+
         parts = [
-            "🆘 *Critical bot error\\!*",
+            heading,
             f"🔑 *API key:* `{_escape_markdown_v2(data.get('api_key_name', 'N/A'))}`",
-            f"📝 *Message: {error_description}",
+            f"📝 *Message:* {error_description}",
             f"📄 *Module/Function:* `{module_function}`",
             f"⏰ *Time:* `{timestamp}`",
         ]
         if action_taken and action_taken != "N/A":
-            parts.append(f"❗ *Action: {action_taken}")
+            parts.append(f"❗ *Action:* {action_taken}")
 
         return "\n".join(parts)
 
@@ -1391,8 +1397,10 @@ class TelegramNotifier:
         chat_id: Optional[str] = None,
         notification_settings: Optional[Dict[str, Any]] = None,
         api_key_name: Optional[str] = None,
+        *,
+        severity: str = "critical",
     ):
-        """Sends a notification about a critical bot error.
+        """Sends a bot notification; critical remains the default severity.
 
         Args:
             notification_settings: User notification settings from the DB (optional).
@@ -1406,12 +1414,11 @@ class TelegramNotifier:
             tb_summary = "\n".join(
                 tb_lines[-3:]
             )  # The last 3 lines are usually the most informative
-            full_error_desc += (
-                f"\n\nTraceback (summary):\n`{_escape_markdown_v2(tb_summary)}`"
-            )
+            full_error_desc += f"\n\nTraceback (summary):\n{tb_summary}"
 
         data = {
-            "error_description": full_error_desc,  # Use the already formatted one with a traceback
+            "error_description": full_error_desc,  # Escape once in the formatter
+            "severity": severity,
             "module_function": module_function,
             "action_taken": action_taken,
             "api_key_name": api_key_name,
@@ -1477,7 +1484,10 @@ class TelegramNotifier:
                 try:
                     plain_message = "🔔 Test notification\n\nThis message confirms that your Chat ID is configured correctly and the bot can send you notifications."
                     await self.bot.send_message(
-                        chat_id, plain_message, disable_web_page_preview=True
+                        chat_id,
+                        plain_message,
+                        parse_mode="",
+                        disable_web_page_preview=True,
                     )
                     logger.info(
                         f"Test notification (plain text fallback) sent successfully to chat_id: {chat_id}"

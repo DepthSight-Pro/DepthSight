@@ -1,4 +1,5 @@
 {
+  "cloudAiTaskUnavailable": "No result is available for AI task {{id}}. Check its status before submitting again.",
   "common": {
     "error": "Error: {{message}}",
     "dark": "dark",

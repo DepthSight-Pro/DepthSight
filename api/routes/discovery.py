@@ -5,7 +5,7 @@ from typing import List
 import redis.asyncio as redis
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import and_, select, func
 
 from .. import crud, models, schemas
 from ..auth import get_current_user
@@ -118,12 +118,30 @@ async def create_genetic_run_endpoint(
     priority = limits.get("celery_task_priority", 9)
 
     try:
+        from api.cloud_compute import uses_cloud_compute
+        from api.cloud_routes import queue_cloud_workload
+
         db_run = await crud.create_genetic_run(
             db=db,
             user_id=current_user.id,
             config_json=run_create.config_json,
             initial_status="PENDING",
         )
+        if uses_cloud_compute():
+            await db.flush()
+            db_run.celery_task_id = await queue_cloud_workload(
+                db,
+                current_user,
+                redis_client,
+                "run_genetic_search_task",
+                {"run_id": str(db_run.id)},
+                priority,
+                quota_feature="run_genetic_search",
+                commit=False,
+            )
+            await db.commit()
+            await db.refresh(db_run)
+            return schemas.GeneticRunResponse.model_validate(db_run)
         # CRITICAL: Commit the transaction BEFORE dispatching Celery task
         # This ensures the GeneticRun record exists when the worker looks for it
         await db.commit()
@@ -146,6 +164,9 @@ async def create_genetic_run_endpoint(
             f"User '{current_user.username}' (ID: {current_user.id}) - Genetic run {db_run.id} created and task {celery_task_handle.id} dispatched with priority {priority}."
         )
         return schemas.GeneticRunResponse.model_validate(db_run)
+    except HTTPException:
+        await db.rollback()
+        raise
     except Exception as e:
         logger.error(
             f"User '{current_user.username}' (ID: {current_user.id}) - Failed to create genetic run: {e}",
@@ -401,4 +422,45 @@ async def get_genetic_run_results(
     found_strategies = await crud.get_found_strategies_for_run(
         db=db, run_id=run_id, limit=limit
     )
-    return [schemas.FoundStrategyResponse.model_validate(fs) for fs in found_strategies]
+    results = [
+        schemas.FoundStrategyResponse.model_validate(fs) for fs in found_strategies
+    ]
+    pending = [
+        result.kpis_json
+        for result in results
+        if result.kpis_json.get("status") == "PENDING_EVALUATION"
+        and result.kpis_json.get("backtest_task_id")
+    ]
+    if not pending:
+        return results
+
+    task, backtest = models.Task, models.BacktestRun
+    evaluations = await db.execute(
+        select(task.task_id, task.status, backtest.id)
+        .outerjoin(
+            backtest,
+            and_(
+                backtest.task_id == task.task_id,
+                backtest.user_id == task.user_id,
+                backtest.status == "COMPLETED",
+            ),
+        )
+        .where(
+            task.task_id.in_({kpis["backtest_task_id"] for kpis in pending}),
+            task.user_id == current_user.id,
+            task.task_type == "backtest",
+        )
+    )
+    by_task = {
+        task_id: (state, backtest_id) for task_id, state, backtest_id in evaluations
+    }
+    for kpis in pending:
+        state, backtest_id = by_task.get(kpis["backtest_task_id"], (None, None))
+        if state in {"SUCCESS", "COMPLETED"}:
+            if backtest_id:
+                kpis.update(status="EVALUATION_COMPLETED", backtest_run_id=backtest_id)
+            else:
+                kpis.update(status="EVALUATION_UNAVAILABLE")
+        elif state in {"FAILED", "FAILURE", "REVOKED", "CANCELED", "CANCELLED"}:
+            kpis.update(status="EVALUATION_UNAVAILABLE")
+    return results

@@ -2527,6 +2527,7 @@ async def get_local_mining_status(
                 pass
 
         from api.nft_verifier import verify_wallet_nft
+
         nft_info = {}
         if clean_wallet:
             try:
@@ -4077,7 +4078,10 @@ async def refresh_user_nft_status(
     import os
     from sqlalchemy import select
     from .. import models, crud
-    from bot_module.node_identity import primary_wallet_address, primary_mining_node_uuid
+    from bot_module.node_identity import (
+        primary_wallet_address,
+        primary_mining_node_uuid,
+    )
 
     # 1. Resolve user's bound wallet address
     config = await crud.get_config_model(db, current_user.id)
@@ -4143,9 +4147,7 @@ async def refresh_user_nft_status(
                             await verify_wallet_nft(wallet_address, force_refresh=True)
                         except Exception:
                             pass
-                        return {
-                            "data": schemas.NftRefreshResponse.model_validate(raw)
-                        }
+                        return {"data": schemas.NftRefreshResponse.model_validate(raw)}
             except Exception as e:
                 logger.error(f"Error refreshing NFT on Hub: {e}")
 

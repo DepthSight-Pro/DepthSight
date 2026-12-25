@@ -106,7 +106,11 @@ def load_training_data(
         return None
     try:
         logger.info(f"{log_prefix} Loading training data from: {file_path}")
-        df = pd.read_csv(file_path, header=0, low_memory=False)
+        from_parquet = file_path.suffix.lower() == ".parquet"
+        if from_parquet:
+            df = pd.read_parquet(file_path)
+        else:
+            df = pd.read_csv(file_path, header=0, low_memory=False)
         logger.info(f"{log_prefix} Initial rows loaded: {len(df)}")
 
         if df.empty:
@@ -114,7 +118,7 @@ def load_training_data(
             return None
         if target_col not in df.columns:
             logger.error(
-                f"{log_prefix} Target column '{target_col}' not found in CSV. Cannot train."
+                f"{log_prefix} Target column '{target_col}' not found. Cannot train."
             )
             return None
 
@@ -155,7 +159,12 @@ def load_training_data(
         direct_feature_cols = [
             col
             for col in df.columns
-            if col.startswith("feature_") or col.startswith("foundation_")
+            if col.startswith(("feature_", "foundation_"))
+            or (
+                from_parquet
+                and col != target_col
+                and pd.api.types.is_numeric_dtype(df[col])
+            )
         ]
         X_direct = df[direct_feature_cols].copy()
         X_json_features = pd.DataFrame()
@@ -710,7 +719,7 @@ def run_river_training_from_config(config: Dict[str, Any]):
         grace_period_val = config.get("ht_grace_period", 200)
         delta_val = config.get("ht_delta", 1e-7)
         model_instance = tree.HoeffdingTreeClassifier(
-            grace_period=grace_period_val, delta=delta_val, seed=42
+            grace_period=grace_period_val, delta=delta_val
         )
         logger.info(
             f"Using model: HoeffdingTreeClassifier with grace_period={grace_period_val}, delta={delta_val}"

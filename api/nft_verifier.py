@@ -247,4 +247,3 @@ async def batch_verify_wallet_nfts(
             }
 
     return mapping
-

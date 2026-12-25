@@ -2,6 +2,7 @@
 and epoch finalization must be single-flight (B7)."""
 
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
@@ -102,6 +103,10 @@ class _ScalarResult:
 class _FakeSession:
     def __init__(self, behavior):
         self._behavior = behavior
+        self.dialect = SimpleNamespace(name="postgresql")
+
+    def get_bind(self):
+        return self
 
     async def execute(self, *args, **kwargs):
         if self._behavior == "raise":
@@ -124,11 +129,11 @@ async def test_epoch_lock_contention_skips():
 
 
 @pytest.mark.asyncio
-async def test_epoch_lock_falls_back_without_pg():
+async def test_epoch_lock_error_fails_closed():
     from tasks import _acquire_epoch_lock
 
-    # SQLite (tests) has no pg_advisory_lock: proceed as before, don't break.
-    assert await _acquire_epoch_lock(_FakeSession("raise"), date(2026, 9, 29)) is True
+    # A production lock failure must not grant permission to settle.
+    assert await _acquire_epoch_lock(_FakeSession("raise"), date(2026, 9, 29)) is False
 
 
 def _insight_report(pnl, blocks, exit_reason="TP_HIT"):

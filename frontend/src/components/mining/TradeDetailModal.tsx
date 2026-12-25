@@ -24,6 +24,8 @@ import {
 	Zap,
 	Code2,
 	Sparkles,
+	Gauge,
+	GitCompareArrows,
 } from "lucide-react";
 import { useToast } from "@/components/ui/use-toast";
 import type { MiningAnalyticsTradeItem } from "@/types/api";
@@ -63,6 +65,26 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
 	const isPending = trade.verificationStatus === "PENDING";
 
 	const nftPassType = trade.nftPassType || (trade.marketContext as Record<string, unknown> | undefined)?.nft_pass_type as string | undefined;
+	const exec = trade.marketContext?.execution && typeof trade.marketContext.execution === "object"
+		? trade.marketContext.execution
+		: null;
+	const hedge = trade.marketContext?.hedge && typeof trade.marketContext.hedge === "object"
+		? trade.marketContext.hedge
+		: null;
+	const tradeModeCtx = trade.marketContext?.mode;
+	const schemaVer = trade.marketContext?.schema_version;
+	const fmtBpsVal = (val: unknown) => {
+		if (val == null || Number.isNaN(Number(val))) return "—";
+		const num = Number(val);
+		return `${num > 0 ? "+" : ""}${num.toFixed(2)} bps`;
+	};
+	const slipTone = (val: unknown) => {
+		if (val == null || Number.isNaN(Number(val))) return "text-foreground";
+		const num = Number(val);
+		if (num <= 0) return "text-emerald-400";
+		if (num <= 5) return "text-amber-300";
+		return "text-rose-400";
+	};
 	const nftBonus = Number(trade.nftMultiplierBonus ?? (trade.marketContext as Record<string, unknown> | undefined)?.nft_multiplier_bonus ?? 0);
 	const effectiveMult = trade.miningMultiplier ?? (1.0 + nftBonus);
 	const baseMult = Math.max(0, Number((effectiveMult - nftBonus).toFixed(2)));
@@ -531,10 +553,27 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
 					{/* Section 7: Market Context */}
 					{trade.marketContext && Object.keys(trade.marketContext).length > 0 && (
 						<div className="space-y-3">
-							<div className="flex items-center justify-between">
-								<div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+							<div className="flex items-center justify-between gap-2">
+								<div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider flex-wrap">
 									<Activity className="w-4 h-4 text-blue-400" />
 									<span>{t("analyticsTradeModalMarketSection")}</span>
+									{tradeModeCtx && (
+										<Badge
+											variant="outline"
+											className={`text-[10px] font-mono px-1.5 py-0 uppercase ${
+												tradeModeCtx === "hedge"
+													? "border-cyan-500/40 text-cyan-300 bg-cyan-500/10"
+													: "border-border/60 text-muted-foreground bg-muted/30"
+											}`}
+										>
+											{String(tradeModeCtx)}
+										</Badge>
+									)}
+									{schemaVer != null && (
+										<Badge variant="outline" className="text-[10px] font-mono px-1.5 py-0 border-border/50 text-muted-foreground">
+											v{String(schemaVer)}
+										</Badge>
+									)}
 								</div>
 								<Button
 									variant="ghost"
@@ -580,10 +619,124 @@ export const TradeDetailModal: React.FC<TradeDetailModalProps> = ({
 								</div>
 							</div>
 
+							{/* Section 7b: Execution Telemetry (v2 — directional & hedge) */}
+							{exec && Object.keys(exec).length > 0 && (
+								<div className="space-y-2.5">
+									<div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+										<Gauge className="w-4 h-4 text-emerald-400" />
+										<span>{t("analyticsTradeModalExecutionSection")}</span>
+									</div>
+									<div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.04]">
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecEntrySlippage")}</div>
+											<div className={`font-mono font-semibold text-xs mt-1 ${slipTone(exec.entry_slippage_bps)}`}>
+												{fmtBpsVal(exec.entry_slippage_bps)}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecExitSlippage")}</div>
+											<div className={`font-mono font-semibold text-xs mt-1 ${slipTone(exec.exit_slippage_bps)}`}>
+												{fmtBpsVal(exec.exit_slippage_bps)}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecSpread")}</div>
+											<div className="font-mono font-semibold text-xs text-foreground mt-1">
+												{exec.spread_entry_bps != null ? `${Number(exec.spread_entry_bps).toFixed(2)} bps` : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecOrderType")}</div>
+											<div className="font-mono font-semibold text-xs text-foreground mt-1">
+												{exec.order_type_entry ? String(exec.order_type_entry) : "—"}
+												{exec.entry_ack_status ? ` · ${String(exec.entry_ack_status)}` : ""}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecSignalPrice")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.signal_price != null ? Number(exec.signal_price).toLocaleString(undefined, { maximumFractionDigits: 8 }) : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecQuotedMid")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.quoted_mid != null ? Number(exec.quoted_mid).toLocaleString(undefined, { maximumFractionDigits: 8 }) : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecLatencyAck")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.latency_send_to_ack_ms != null ? `${Number(exec.latency_send_to_ack_ms)} ms` : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecLatencyFill")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.latency_ack_to_fill_ms != null ? `${Number(exec.latency_ack_to_fill_ms)} ms` : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecFills")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.fills_count != null ? String(exec.fills_count) : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecMakerRatio")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.maker_ratio != null ? `${(Number(exec.maker_ratio) * 100).toFixed(0)}%` : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecFunding")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.funding_rate_entry != null ? `${(Number(exec.funding_rate_entry) * 100).toFixed(4)}%` : "—"}
+											</div>
+										</div>
+										<div>
+											<div className="text-[11px] text-muted-foreground">{t("analyticsTradeModalExecCommissions")}</div>
+											<div className="font-mono text-xs text-foreground mt-1">
+												{exec.total_commission_usd != null
+													? `$${Number(exec.total_commission_usd).toFixed(4)}`
+													: exec.entry_commission_usd != null
+														? `$${Number(exec.entry_commission_usd).toFixed(4)}`
+														: "—"}
+											</div>
+										</div>
+									</div>
+								</div>
+							)}
+
+							{/* Section 7c: Hedge Context (v2 — hedge pairs only) */}
+							{hedge && Object.keys(hedge).length > 0 && (
+								<div className="space-y-2.5">
+									<div className="flex items-center gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+										<GitCompareArrows className="w-4 h-4 text-cyan-400" />
+										<span>{t("analyticsTradeModalHedgeSection")}</span>
+									</div>
+									<div className="flex flex-wrap gap-2 p-4 rounded-xl border border-cyan-500/20 bg-cyan-500/[0.04]">
+										{Object.entries(hedge).map(([k, v]) => (
+											<span
+												key={k}
+												className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-background/60 border border-border/50 font-mono text-[11px]"
+											>
+												<span className="text-muted-foreground">{k}:</span>
+												<span className="text-cyan-300 font-semibold break-all">
+													{typeof v === "object" ? JSON.stringify(v) : String(v)}
+												</span>
+											</span>
+										))}
+									</div>
+								</div>
+							)}
+
 							{trade.marketContext.session == null &&
 							trade.marketContext.natr == null &&
 							trade.marketContext.adx == null &&
-							trade.marketContext.volume_ratio == null && (
+							trade.marketContext.volume_ratio == null &&
+							!exec &&
+							!hedge && (
 								<div className="text-xs text-muted-foreground italic px-1">
 									{t("analyticsTradeModalMarketNoData")}
 								</div>

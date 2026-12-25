@@ -19,8 +19,10 @@ unreachable, starting is ALLOWED: losing visibility must never degrade into
 "nobody can trade". The cap is a load guard, not access control.
 """
 
+import json
 import logging
 import os
+from math import ceil
 from typing import List, Tuple
 
 import redis.asyncio as redis
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 FLEET_STRATEGY_KEY_PREFIX = "depthsight:fleet:strategies:"
 FLEET_CONTROLLER_KEY_PREFIX = "depthsight:fleet:controllers:"
+FLEET_RESOURCE_KEY_PREFIX = "depthsight:fleet:resources:"
 # Must exceed the publish interval (60s) several times over so a crashed or
 # restarted shard drops out of the sum instead of being counted forever. A
 # too-short TTL would let a briefly stalled shard read as freed capacity.
@@ -89,6 +92,98 @@ async def read_fleet_strategies(redis_client: redis.Redis) -> Tuple[int, int]:
 async def read_fleet_controllers(redis_client: redis.Redis) -> Tuple[int, int]:
     """(bot controllers, shards reporting)."""
     return await _sum_gauge(redis_client, FLEET_CONTROLLER_KEY_PREFIX)
+
+
+async def read_fleet_resources(redis_client: redis.Redis) -> list[dict]:
+    samples = []
+    async for key in redis_client.scan_iter(
+        match=f"{FLEET_RESOURCE_KEY_PREFIX}*", count=100
+    ):
+        if value := await redis_client.get(key):
+            samples.append(json.loads(value))
+    return samples
+
+
+def fleet_capacity_preview(
+    samples, now, strategies_per_host, *, accounts_per_host=0, streams_per_host=0
+):
+    """Estimate additional hosts from fresh telemetry for the operator."""
+    if strategies_per_host <= 0:
+        return {"state": "disabled"}
+    hosts = {}
+    for sample in samples:
+        try:
+            age = now - float(sample["timestamp"])
+            count = int(sample["strategy_instances"])
+            accounts = (
+                int(sample["trading_accounts"])
+                if accounts_per_host
+                else int(sample.get("trading_accounts", 0))
+            )
+            streams = (
+                int(sample["private_streams"])
+                if streams_per_host
+                else int(sample.get("private_streams", 0))
+            )
+            positions = int(sample.get("positions_under_management", 0))
+            cpu = float(sample["host_cpu_percent"])
+            total_memory = int(sample["host_memory_total_bytes"])
+            free_memory = int(sample["host_memory_available_bytes"])
+            host = sample["worker"]
+            shard = int(sample["shard"])
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return {"state": "unknown"}
+        if not (
+            isinstance(host, str)
+            and host
+            and 0 <= age < FLEET_KEY_TTL_SECONDS
+            and min(count, accounts, streams, positions) >= 0
+            and 0 <= cpu <= 100
+            and 0 <= free_memory <= total_memory
+            and total_memory > 0
+        ):
+            return {"state": "unknown"}
+        host_shards = hosts.setdefault(host, {})
+        host_shards[shard] = (
+            count,
+            accounts,
+            streams,
+            positions,
+            cpu >= 85 or free_memory / total_memory <= 0.15,
+        )
+    if not hosts:
+        return {"state": "unknown"}
+
+    active, accounts, streams, positions = (
+        sum(sample[index] for shards in hosts.values() for sample in shards.values())
+        for index in range(4)
+    )
+    saturated_hosts = sum(
+        any(
+            (count or positions) and saturated
+            for count, _, _, positions, saturated in shards.values()
+        )
+        for shards in hosts.values()
+    )
+    spare_hosts = len(hosts) - saturated_hosts
+    additional = max(
+        0,
+        ceil(active / strategies_per_host) - len(hosts),
+        ceil(accounts / accounts_per_host) - len(hosts) if accounts_per_host else 0,
+        ceil(streams / streams_per_host) - len(hosts) if streams_per_host else 0,
+        int(saturated_hosts > 0 and spare_hosts == 0),
+    )
+    return {
+        "state": "review",
+        "hosts_reporting": len(hosts),
+        "active_strategies_observed": active,
+        "accounts_observed": accounts,
+        "private_streams_observed": streams,
+        "positions_observed": positions,
+        "saturated_hosts": saturated_hosts,
+        "additional_hosts_estimate": additional,
+        "scale_in_requires_exchange_reconciliation": True,
+    }
 
 
 async def is_fleet_at_capacity(redis_client: redis.Redis) -> Tuple[bool, str]:
