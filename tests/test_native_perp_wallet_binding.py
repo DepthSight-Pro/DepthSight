@@ -12,6 +12,7 @@ import subprocess
 import pytest
 
 from api.native_wallet_service import WalletService
+from tests.optional_dependencies import require_optional_package
 from api.native_wallet_store import WalletStore, metadata, resolve_native_binding
 from bot_module.exchanges.native.catalog import (
     NativeVenueError,
@@ -664,6 +665,8 @@ async def test_decibel_committed_fee_receipt_object_argument_and_original_window
 @pytest.mark.asyncio
 async def test_native_generated_key_expiry_exact_signed_scope(exchange, days):
     net = network_for(exchange)
+    if net.venue == "decibel":
+        require_optional_package("aptos_sdk")
     records = []
 
     class Store:

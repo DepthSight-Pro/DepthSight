@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { apiClient } from "@/lib/apiClient";
@@ -39,6 +39,17 @@ export default function NativeApiKeyInventory({keys, paused = false}: {keys: Key
     const language = i18n.resolvedLanguage || i18n.language || "en";
     const tr = (en: string, ru: string) => language.startsWith("ru") ? ru : en;
     const nativeKeys = keys.filter(k => scope(k.exchange));
+    const [now, setNow] = useState(() => Date.now());
+    useEffect(() => {
+        if (!nativeKeys.length) return;
+        const update = () => setNow(Date.now());
+        const timer = window.setInterval(update, 1000);
+        window.addEventListener("focus", update);
+        return () => {
+            window.clearInterval(timer);
+            window.removeEventListener("focus", update);
+        };
+    }, [nativeKeys.length]);
     const inventory = useQuery({
         queryKey: authScopedQueryKey("native-wallet-inventory", nativeKeys.map(k => k.id).sort((a,b)=>a-b)),
         queryFn: () => apiClient<Inventory>("/config/native-wallets", {cache:"no-store"}),
@@ -59,7 +70,7 @@ export default function NativeApiKeyInventory({keys, paused = false}: {keys: Key
             if (!target) return null;
             const b=inventory.isError ? undefined : linkedBinding(k, rows);
             const finiteExpiry=b && Number.isSafeInteger(b.expires_at) && b.expires_at>0 && b.expires_at<=8640000000000;
-            const expired=finiteExpiry && b!.expires_at *1000 <= Date.now();
+            const expired=finiteExpiry && b!.expires_at *1000 <= now;
             const expiry = finiteExpiry
                 ? new Date(b!.expires_at*1000).toLocaleString(language)
                 : b?.venue==="risex" && b.expires_at===0

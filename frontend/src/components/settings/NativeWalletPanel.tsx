@@ -168,11 +168,17 @@ export const profileLabel = (p: Profile) =>
 export function useNativeWalletStatus(open: boolean) {
 	const [data, setData] = useState<Status>(emptyStatus);
 	const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+	const [previousOpen, setPreviousOpen] = useState(open);
+	if (open !== previousOpen) {
+		setPreviousOpen(open);
+		if (open) {
+			setData(emptyStatus);
+			setStatus("loading");
+		}
+	}
 	useEffect(() => {
 		if (!open) return;
 		let active = true;
-		setData(emptyStatus);
-		setStatus("loading");
 		void api<Status>("")
 			.then((result) => {
 				if (active) {
@@ -669,7 +675,8 @@ export function OperatorHubPreview({
 			setPendingId(r.approval.approval_id);
 		}
 		if(r.ready===true&&r.readiness==="ready"&&onReady&&!completed.current){
-			try{await onReady();completed.current=true;}catch(e){throw e;}
+			await onReady();
+			completed.current=true;
 		}
 	}
 	useEffect(()=>{if(!disabled)void run(read);},[base,disabled]);
